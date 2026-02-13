@@ -1,8 +1,17 @@
 import { createServer, Server, Socket } from "node:net";
 import { unlink } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+
+const LOG_FILE = path.join(os.homedir(), ".claudio", "debug.log");
+
+function debugLog(msg: string) {
+  try {
+    mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+    appendFileSync(LOG_FILE, `${new Date().toISOString()} [bridge] ${msg}\n`);
+  } catch {}
+}
 
 export interface HookRequest {
   /** Hook event type (e.g. "PreToolUse", "PostToolUse", "Notification") */
@@ -30,6 +39,7 @@ export class HookBridge {
   private server: Server | null = null;
   private handlers: Map<string, BridgeHandler> = new Map();
   private defaultHandler: BridgeHandler = () => ({ exitCode: 0 });
+  private debug = false;
   readonly socketPath: string;
 
   constructor(pid?: number) {
@@ -47,6 +57,11 @@ export class HookBridge {
     this.defaultHandler = handler;
   }
 
+  /** Enable debug logging to ~/.claudio/debug.log */
+  setDebug(enabled: boolean): void {
+    this.debug = enabled;
+  }
+
   /** Start listening for hook connections */
   async start(): Promise<void> {
     // Clean up stale socket
@@ -55,7 +70,7 @@ export class HookBridge {
     }
 
     return new Promise((resolve, reject) => {
-      this.server = createServer((conn: Socket) => {
+      this.server = createServer({ allowHalfOpen: true }, (conn: Socket) => {
         this.handleConnection(conn);
       });
 
@@ -91,10 +106,16 @@ export class HookBridge {
     conn.on("end", async () => {
       try {
         const req: HookRequest = JSON.parse(data);
+        if (this.debug) {
+          debugLog(`← ${req.event}${req.tool ? ` tool=${req.tool}` : ""} input=${(req.input ?? "").length}b`);
+        }
         const handler = this.handlers.get(req.event) ?? this.defaultHandler;
         const resp = await handler(req);
+        if (this.debug) {
+          debugLog(`→ ${req.event} exit=${resp.exitCode}${resp.output ? ` out=${resp.output.length}b` : ""}`);
+        }
         conn.end(JSON.stringify(resp));
-      } catch (err) {
+      } catch {
         // On error, allow by default (don't break Claude's flow)
         conn.end(JSON.stringify({ exitCode: 0 }));
       }
@@ -102,19 +123,29 @@ export class HookBridge {
   }
 }
 
+/** Stable path for the bridge script — lives permanently in ~/.claudio/ */
+export const BRIDGE_SCRIPT_PATH = path.join(os.homedir(), ".claudio", "bridge.sh");
+
 /**
  * Generate the claudio-hook bridge script content.
- * This script gets called by Claude's hook system and talks to claudio via the socket.
+ * Uses $CLAUDIO_SOCKET env var for the socket path — each claudio instance
+ * sets this before spawning Claude, so multiple instances work in parallel.
  */
-export function generateBridgeScript(socketPath: string): string {
+export function generateBridgeScript(): string {
   return `#!/usr/bin/env bash
-# claudio-hook bridge — called by Claude's hook system, talks to claudio via unix socket
-# Usage: claudio-hook <event> [tool]
-set -euo pipefail
+# claudio bridge — called by Claude's hook system, talks to claudio via unix socket
+# Socket path comes from $CLAUDIO_SOCKET (set per-instance by claudio)
+# Usage: bridge.sh <event> [tool]
 
 EVENT="\${1:-unknown}"
 TOOL="\${2:-}"
 INPUT="\${CLAUDE_HOOK_INPUT:-}"
+SOCKET="\${CLAUDIO_SOCKET:-}"
+
+# No socket means claudio isn't driving — allow silently
+if [ -z "$SOCKET" ] || [ ! -S "$SOCKET" ]; then
+  exit 0
+fi
 
 # Build JSON request
 REQUEST="$(cat <<HOOKEOF
@@ -123,7 +154,7 @@ HOOKEOF
 )"
 
 # Send to claudio socket, get response
-RESPONSE="$(echo "$REQUEST" | socat - UNIX-CONNECT:${socketPath} 2>/dev/null)" || {
+RESPONSE="$(echo "$REQUEST" | socat - UNIX-CONNECT:"$SOCKET" 2>/dev/null)" || {
   # Socket not available — allow by default
   exit 0
 }
@@ -139,4 +170,16 @@ fi
 
 exit "$EXIT_CODE"
 `;
+}
+
+/**
+ * Ensure the stable bridge script exists at ~/.claudio/bridge.sh.
+ * Overwrites if present (idempotent — content is deterministic).
+ */
+export async function ensureBridgeScript(): Promise<string> {
+  const { mkdir, writeFile, chmod } = await import("node:fs/promises");
+  await mkdir(path.dirname(BRIDGE_SCRIPT_PATH), { recursive: true });
+  await writeFile(BRIDGE_SCRIPT_PATH, generateBridgeScript());
+  await chmod(BRIDGE_SCRIPT_PATH, 0o755);
+  return BRIDGE_SCRIPT_PATH;
 }

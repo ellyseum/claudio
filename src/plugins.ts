@@ -156,6 +156,7 @@ export async function resolvePlugins(
   active: ResolvedPlugin[];
   disabled: ResolvedPlugin[];
   official: OfficialPlugin[];
+  withHooks: Map<string, string>;
 }> {
   const config = await loadPluginsConfig();
   const seen = new Map<string, ResolvedPlugin>();
@@ -216,9 +217,19 @@ export async function resolvePlugins(
   // 5. Official plugins (read-only awareness)
   const official = await readOfficialPlugins();
 
-  return { active, disabled, official };
+  // 6. Detect which active plugins have hooks
+  const withHooks = new Map<string, string>();
+  for (const plugin of active) {
+    const hooksPath = path.join(plugin.path, "hooks", "hooks.json");
+    if (existsSync(hooksPath)) {
+      withHooks.set(plugin.name, plugin.path);
+    }
+  }
+
+  return { active, disabled, official, withHooks };
 }
 
+/** Build --plugin-dir args for Claude from resolved plugins. */
 export function toPluginDirArgs(plugins: ResolvedPlugin[]): string[] {
   const args: string[] = [];
   for (const p of plugins) {

@@ -1,9 +1,10 @@
+// Core PTY + hooks + bridge
 export { ClaudeIO, type ClaudeIOOptions } from "./pty.js";
 export { HookEngine, type Hook, type HookConfig } from "./hooks.js";
 export { loadConfig } from "./config.js";
 export { assembleMemory } from "./identity.js";
 export { resolveProfile, listProfiles, setDefaultProfile, injectBridgeHooks, profileToClaudeArgs, type Profile, type ProfilesConfig } from "./profiles.js";
-export { HookBridge, generateBridgeScript, type HookRequest, type HookResponse, type BridgeHandler } from "./bridge.js";
+export { HookBridge, generateBridgeScript, ensureBridgeScript, BRIDGE_SCRIPT_PATH, type HookRequest, type HookResponse, type BridgeHandler } from "./bridge.js";
 export {
   loadPluginsConfig, savePluginsConfig, resolvePlugins, toPluginDirArgs,
   scanSource, readOfficialPlugins,
@@ -12,3 +13,13 @@ export {
   type PluginsConfig, type PluginSource, type PluginEntry,
   type ResolvedPlugin, type OfficialPlugin,
 } from "./plugins.js";
+export { generateProfilePlugin } from "./plugin-gen.js";
+
+// Ralph + Status (library classes — used by builtin plugins)
+export { RalphLoop, type RalphConfig } from "./ralph.js";
+export { writeStatusOverlay, type StatusInfo } from "./tmux.js";
+
+// Plugin system
+export type { ClaudioPlugin, PluginContext, SubcommandDef, FlagDef, KeybindingDef, PluginOrder, BridgeHandler as PluginBridgeHandler } from "./plugin-api.js";
+export { type EventBus, createEventBus } from "./event-bus.js";
+export { discoverBuiltins, sortPlugins, parsePluginFlags, buildClaimedFlags, composeHelp } from "./plugin-loader.js";

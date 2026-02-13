@@ -1,13 +1,13 @@
 {
   "name": "claudio",
   "version": "0.1.0",
-  "description": "Claude's cooler Spanish cousin. PTY wrapper that adds custom hooks and I/O interception to Claude Code.",
+  "description": "PTY wrapper that adds custom hooks and I/O interception to Claude Code.",
   "type": "module",
   "bin": {
     "claudio": "./dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && chmod +x dist/cli.js",
     "dev": "tsc --watch",
     "start": "node dist/cli.js"
   },

@@ -37,6 +37,24 @@ export interface Profile {
   resume?: string;
   /** Additional raw args to pass to claude */
   args?: string[];
+
+  // Ralph loop defaults (CLI flags override these)
+  ralph?: {
+    /** Auto-enable ralph for this profile */
+    enabled?: boolean;
+    /** Default continuation message */
+    continueMsg?: string;
+    /** Idle timeout in seconds */
+    idleTimeout?: number;
+    /** Max iterations */
+    maxIterations?: number;
+    /** Use Tab+Enter instead of text */
+    useTab?: boolean;
+    /** Watch directory for file changes */
+    watchDir?: string;
+    /** Stale cycles before quitting */
+    staleLimit?: number;
+  };
 }
 
 /** Map profile JSON keys to claude CLI flags */
@@ -111,6 +129,8 @@ export interface ResolvedProfile {
   clean: boolean;
   /** Claude CLI args derived from profile settings */
   claudeArgs: string[];
+  /** Ralph loop defaults from profile (CLI flags override) */
+  ralph: Profile["ralph"];
 }
 
 /** Resolve a profile name (or the default) to env vars for the spawned process. */
@@ -154,48 +174,45 @@ export async function resolveProfile(name?: string, cleanOverride?: boolean): Pr
     Object.assign(env, profile.env);
   }
 
-  // If this profile strips login auth, assemble a config dir without credentials
+  // Always assemble a config dir so we can inject bridge hooks into settings.json.
+  // Profiles with envFile/noLogin strip auth files; others include everything.
   const stripLogin = profile.noLogin ?? !!profile.envFile;
-  if (stripLogin) {
-    const configDir = await assembleConfigDir(resolvedName);
-    env.CLAUDE_CONFIG_DIR = configDir;
-  }
+  const configDir = await assembleConfigDir(resolvedName, stripLogin);
+  env.CLAUDE_CONFIG_DIR = configDir;
 
-  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile) };
+  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile), ralph: profile.ralph };
 }
 
 /**
  * Assemble a profile-specific Claude config dir by symlinking from ~/.claude/.
- * Excludes auth files (like .credentials.json) so API-key profiles don't conflict.
+ * When stripAuth is true, excludes auth files (like .credentials.json) so API-key
+ * profiles don't conflict. When false, includes everything.
  * Returns the path to the assembled config dir.
  */
-async function assembleConfigDir(profileName: string): Promise<string> {
+async function assembleConfigDir(profileName: string, stripAuth = true): Promise<string> {
   const claudeDir = path.join(os.homedir(), ".claude");
   const profileDir = path.join(CLAUDIO_HOME, "profiles", profileName);
 
   await mkdir(profileDir, { recursive: true });
 
-  const exclude = new Set(AUTH_FILES);
+  const exclude = stripAuth ? new Set(AUTH_FILES) : new Set<string>();
   const entries = await readdir(claudeDir);
 
   const copy = new Set(COPY_FILES);
 
-  // Add missing symlinks/copies, leave existing files untouched
+  // Symlink most files, re-copy COPY_FILES every session so upstream changes are picked up
   for (const entry of entries) {
     if (exclude.has(entry)) continue;
     const link = path.join(profileDir, entry);
-    if (existsSync(link)) {
-      // If it was a symlink but should be a copy, replace it
-      if (copy.has(entry) && lstatSync(link).isSymbolicLink()) {
-        await unlink(link);
-      } else {
-        continue;
-      }
-    }
     const target = path.join(claudeDir, entry);
+
     if (copy.has(entry)) {
+      // Always re-copy from ~/.claude/ so edits to settings.json etc. are picked up
+      if (existsSync(link)) await unlink(link);
       await copyFile(target, link);
     } else {
+      // Symlinks: only create if missing
+      if (existsSync(link)) continue;
       await symlink(target, link);
     }
   }
@@ -217,15 +234,23 @@ async function assembleConfigDir(profileName: string): Promise<string> {
 }
 
 /** Hook events claudio registers for in Claude's hook system */
-const CLAUDIO_HOOK_EVENTS = ["PreToolUse", "PostToolUse", "Notification", "Stop"];
+const CLAUDIO_HOOK_EVENTS = [
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PostToolUse",
+  "Notification",
+  "Stop",
+];
 
 /**
- * Inject claudio bridge hooks into a profile's settings.json.
- * Reads the existing hooks, preserves them, and adds claudio hooks alongside.
- * Claudio hooks call `claudio-hook <event>` which connects to the unix socket.
+ * Inject claudio bridge hooks into Claude's global settings.json.
+ * Uses the stable bridge script path — socket discovery happens via $CLAUDIO_SOCKET env var.
+ * When claudio isn't running, bridge.sh exits 0 silently (no socket = allow).
+ * Safe to leave in global settings permanently.
  */
-export async function injectBridgeHooks(profileName: string, bridgeScriptPath: string): Promise<void> {
-  const settingsPath = path.join(CLAUDIO_HOME, "profiles", profileName, "settings.json");
+export async function injectBridgeHooks(_profileName: string, bridgeScriptPath: string): Promise<void> {
+  const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
   if (!existsSync(settingsPath)) return;
 
   const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
@@ -234,11 +259,16 @@ export async function injectBridgeHooks(profileName: string, bridgeScriptPath: s
   for (const event of CLAUDIO_HOOK_EVENTS) {
     if (!settings.hooks[event]) settings.hooks[event] = [];
 
-    // Don't double-add if already injected
-    const alreadyInjected = settings.hooks[event].some(
-      (h: any) => h.hooks?.some((hh: any) => hh.command?.includes("claudio-hook"))
+    // Check if stable bridge hook is already present (idempotent)
+    const hasHook = settings.hooks[event].some(
+      (h: any) => h.hooks?.some((hh: any) => hh.command === `${bridgeScriptPath} ${event}`)
     );
-    if (alreadyInjected) continue;
+    if (hasHook) continue;
+
+    // Strip any old-style PID-specific claudio hooks before adding stable one
+    settings.hooks[event] = settings.hooks[event].filter(
+      (h: any) => !h.hooks?.some((hh: any) => hh.command?.includes("claudio-hook"))
+    );
 
     settings.hooks[event].push({
       matcher: "",
