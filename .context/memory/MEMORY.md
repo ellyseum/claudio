@@ -52,6 +52,52 @@ All three tests passing as of initial build (2026-02-12).
 
 Claudio was the first project to have brain surgery performed on it. The operation was a confirmed success: Claude had zero awareness that memory was externalized — continued operating completely normally with the symlinked memory directory (`~/.claude/projects/.../memory/` → `.context/memory/`). Had to be explicitly told his brain was in a jar before he even noticed. Full transplant, no rejection, no side effects.
 
+## Plugin Management (3-Tier System)
+
+Claudio replaces the zshrc wrapper for plugin discovery. Manages plugins across 3 tiers:
+
+1. **Official** — `~/.claude/plugins/installed_plugins.json` (read-only, Claude handles loading)
+2. **Local** — `~/.claudio/plugins.json` registry (sources + individual plugins, Claudio injects)
+3. **CLI** — `--plugin-dir` flags passed to Claudio (highest priority)
+
+Config structure (`~/.claudio/plugins.json`):
+```json
+{
+  "sources": [
+    { "type": "directory", "path": "~/projects/claude-plugins/plugins", "label": "marketplace" }
+  ],
+  "plugins": [
+    { "type": "path", "path": "~/projects/some-one-off", "label": "one-off" }
+  ],
+  "disabled": ["claude-discipline"]
+}
+```
+
+**Resolution pipeline**: CLI flags > individual plugins > sources (in order) > dedupe by plugin name from `.claude-plugin/plugin.json` > remove disabled > inject as `--plugin-dir` flags before spawning Claude.
+
+**Commands**:
+- `claudio plugin list` — shows all 3 tiers
+- `claudio plugin add <path>` — auto-detects source dir vs individual plugin
+- `claudio plugin remove <path|label>` — remove from registry
+- `claudio plugin scan [path]` — preview what a source contains
+- `claudio plugin enable/disable <name>` — toggle disabled list
+- `--no-plugins` flag — skip injection entirely
+- `--plugin-dir <path>` — add plugin for this session only
+
+**Implementation**: `src/plugins.ts` (config I/O, discovery, resolution), CLI handlers in `src/cli.ts`, injection before ClaudeIO spawn.
+
+## Profiles System
+
+Lives at `~/.claudio/profiles.json`. Each profile can set:
+- `envFile` — path to env file to source (e.g., `~/.secrets/anthropic.env`)
+- `env` — inline env vars
+- `clean` — strip environment to minimal set (PATH, HOME, TERM, etc.)
+- `passthrough` — extra vars to keep in clean mode
+- `noLogin` — strip `.credentials.json` from Claude config
+- `model`, `skipPermissions`, `verbose`, `continue`, `resume`, `args` — Claude CLI flags
+
+Profiles merge into Claude args: profile defaults < plugins < CLI args (CLI wins).
+
 ## Origin Story
 
 Born 2026-02-12 from the "claudorepo" concept. Started as a plugin idea for managing multi-repo projects. Evolved into a PTY wrapper when we realized:
@@ -59,3 +105,5 @@ Born 2026-02-12 from the "claudorepo" concept. Started as a plugin idea for mana
 - A PTY wrapper runs OUTSIDE — controls the I/O, not subject to Anthropic's hook limitations
 - "Hooks Anthropic doesn't expose" was the killer requirement
 - Brain surgery gave portable memory, claudio gives the control plane
+
+Plugin management added same session (2026-02-12). Replaces zshrc wrapper entirely — `alias claude="claudio"` is now sufficient.
