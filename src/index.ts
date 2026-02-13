@@ -1,8 +1,9 @@
-// Core PTY + hooks + bridge
+// Core PTY + hooks + bridge + console
 export { ClaudeIO, type ClaudeIOOptions } from "./pty.js";
 export { HookEngine, type Hook, type HookConfig } from "./hooks.js";
 export { loadConfig } from "./config.js";
 export { assembleMemory } from "./identity.js";
+export { console, setConsoleOptions } from "./console.js";
 export { resolveProfile, listProfiles, setDefaultProfile, injectBridgeHooks, profileToClaudeArgs, type Profile, type ProfilesConfig } from "./profiles.js";
 export { HookBridge, generateBridgeScript, ensureBridgeScript, BRIDGE_SCRIPT_PATH, type HookRequest, type HookResponse, type BridgeHandler } from "./bridge.js";
 export {
@@ -17,7 +18,7 @@ export { generateProfilePlugin } from "./plugin-gen.js";
 
 // Ralph + Status (library classes — used by builtin plugins)
 export { RalphLoop, type RalphConfig } from "./ralph.js";
-export { writeStatusOverlay, type StatusInfo } from "./tmux.js";
+export { writeStatusOverlay, showToast, type StatusInfo, type ToastEvent } from "./tmux.js";
 
 // Plugin system
 export type { ClaudioPlugin, PluginContext, SubcommandDef, FlagDef, KeybindingDef, PluginOrder, BridgeHandler as PluginBridgeHandler } from "./plugin-api.js";

@@ -51,10 +51,14 @@ export class HookEngine {
 
     let output = data;
     const toRemove: string[] = [];
+    let matched = false;
 
+    // Check ALL hooks against the current buffer before resetting.
+    // Previous bug: buffer was cleared after first match, hiding subsequent matches.
     for (const hook of this.hooks) {
       const match = this.buffer.match(hook.pattern);
       if (match) {
+        matched = true;
         await hook.handler(match, write);
 
         if (hook.suppress) {
@@ -64,10 +68,12 @@ export class HookEngine {
         if (hook.once) {
           toRemove.push(hook.name);
         }
-
-        // Reset buffer after match to avoid re-triggering
-        this.buffer = "";
       }
+    }
+
+    // Reset buffer AFTER all hooks have checked — prevents multi-match miss
+    if (matched) {
+      this.buffer = "";
     }
 
     // Clean up one-shot hooks

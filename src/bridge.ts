@@ -99,11 +99,24 @@ export class HookBridge {
   private handleConnection(conn: Socket): void {
     let data = "";
 
+    // Safety timeout — if client doesn't finish within 10s, allow and close
+    const timeout = setTimeout(() => {
+      conn.end(JSON.stringify({ exitCode: 0 }));
+      conn.destroy();
+    }, 10_000);
+
     conn.on("data", (chunk) => {
       data += chunk.toString();
+      // Bound incoming data (1MB max)
+      if (data.length > 1_048_576) {
+        clearTimeout(timeout);
+        conn.end(JSON.stringify({ exitCode: 0 }));
+        conn.destroy();
+      }
     });
 
     conn.on("end", async () => {
+      clearTimeout(timeout);
       try {
         const req: HookRequest = JSON.parse(data);
         if (this.debug) {
@@ -153,9 +166,9 @@ REQUEST="$(cat <<HOOKEOF
 HOOKEOF
 )"
 
-# Send to claudio socket, get response
-RESPONSE="$(echo "$REQUEST" | socat - UNIX-CONNECT:"$SOCKET" 2>/dev/null)" || {
-  # Socket not available — allow by default
+# Send to claudio socket, get response (5s timeout prevents hanging Claude's pipeline)
+RESPONSE="$(echo "$REQUEST" | socat -t5 - UNIX-CONNECT:"$SOCKET" 2>/dev/null)" || {
+  # Socket not available or timeout — allow by default
   exit 0
 }
 

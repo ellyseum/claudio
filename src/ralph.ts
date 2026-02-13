@@ -3,9 +3,9 @@ import { watch, type FSWatcher } from "node:fs";
 export interface RalphConfig {
   /** Original task description — re-injected after compaction */
   task?: string;
-  /** Script queue — prompts sent in order, then falls back to continueMsg */
+  /** Script queue — prompts sent in order, then falls back to default mode */
   prompts?: string[];
-  /** Default continuation message (default: "continue") */
+  /** Repeating message to send instead of Tab (e.g. "continue"). Omit for tab-first. */
   continueMsg?: string;
   /** Safety limit — stops after N auto-continues (default: 50) */
   maxIterations?: number;
@@ -15,16 +15,19 @@ export interface RalphConfig {
   watchDir?: string;
   /** Consecutive idle cycles with no file changes before quitting (default: 3) */
   staleLimit?: number;
-  /** Use Tab+Enter instead of text for default continuations — lets Claude pick its own next step */
-  useTab?: boolean;
+  /** Milliseconds to wait for Tab response before giving up (default: 500) */
+  tabTimeout?: number;
 }
 
 /**
  * The Ralph Loop — autonomous auto-continue for Claudio.
  *
- * Detects when Claude is idle (no PTY output for N seconds) and
- * injects the next prompt. Handles compaction recovery, script queues,
- * file-change staleness detection, and user override (any keystroke cancels).
+ * Default mode: sends Tab to trigger Claude's autosuggestion. If Claude
+ * produces a suggestion (output within tabTimeout), sends Enter to accept.
+ * If Tab produces no response, Ralph deactivates — nothing to do.
+ *
+ * If continueMsg is set, sends that text instead of Tab (no exit on silence).
+ * Script queue and compaction recovery always send explicit text prompts.
  */
 export class RalphLoop {
   active: boolean;
@@ -33,13 +36,19 @@ export class RalphLoop {
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private queue: string[];
-  private continueMsg: string;
   private maxIterations: number;
   private idleMs: number;
+  private tabTimeoutMs: number;
+  private continueMsg: string | undefined;
   private task: string | undefined;
   private write: (data: string) => void;
   private onStatusChange: ((active: boolean) => void) | null = null;
-  private useTab: boolean;
+  private onMaxIterations: (() => void) | null = null;
+  private onTabEmpty: (() => void) | null = null;
+
+  // Tab response tracking
+  private waitingForTab = false;
+  private tabTimer: ReturnType<typeof setTimeout> | null = null;
 
   // File watcher state
   private watcher: FSWatcher | null = null;
@@ -50,13 +59,13 @@ export class RalphLoop {
   constructor(config: RalphConfig, write: (data: string) => void) {
     this.active = true;
     this.queue = [...(config.prompts ?? [])];
-    this.continueMsg = config.continueMsg ?? "continue";
     this.maxIterations = config.maxIterations ?? 50;
     this.idleMs = (config.idleTimeout ?? 3) * 1000;
+    this.tabTimeoutMs = config.tabTimeout ?? 500;
+    this.continueMsg = config.continueMsg;
     this.task = config.task;
     this.write = write;
     this.staleLimit = config.staleLimit ?? 3;
-    this.useTab = config.useTab ?? false;
 
     // If a task is given but no explicit queue, the task is the first prompt
     if (config.task && this.queue.length === 0) {
@@ -74,9 +83,44 @@ export class RalphLoop {
     this.onStatusChange = cb;
   }
 
+  /** Subscribe to max iterations reached */
+  onMaxIterationsReached(cb: () => void): void {
+    this.onMaxIterations = cb;
+  }
+
+  /** Subscribe to tab producing no suggestion (ralph will deactivate) */
+  onTabEmptyExit(cb: () => void): void {
+    this.onTabEmpty = cb;
+  }
+
   /** Called on every PTY output chunk — resets the idle timer */
-  onOutput(): void {
+  onOutput(data?: string): void {
     if (!this.active) return;
+
+    // If we're waiting for Tab to produce a suggestion, check if this
+    // output has real printable content (not just ANSI cursor echo).
+    if (this.waitingForTab && data) {
+      const printable = data
+        .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")  // OSC
+        .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")          // CSI
+        .replace(/\x1b[()][A-Z0-9]/g, "")                 // charset
+        .replace(/\x1b[=>]/g, "")                          // keypad
+        .replace(/[\x00-\x1f\x7f]/g, "")                  // control chars
+        .trim();
+
+      if (printable.length > 0) {
+        // Real suggestion text arrived — accept it
+        this.waitingForTab = false;
+        if (this.tabTimer) {
+          clearTimeout(this.tabTimer);
+          this.tabTimer = null;
+        }
+        setTimeout(() => this.write("\r"), 150);
+      }
+      // If only ANSI sequences, ignore — still waiting for real content
+      return;
+    }
+
     this.resetTimer();
   }
 
@@ -95,6 +139,7 @@ export class RalphLoop {
     this.active = true;
     this.staleCount = 0;
     this.fileChangedSinceLastSend = false;
+    this.waitingForTab = false;
     this.resetTimer();
     this.onStatusChange?.(true);
   }
@@ -102,7 +147,12 @@ export class RalphLoop {
   /** Deactivate — clear timer, stop watcher */
   deactivate(): void {
     this.active = false;
+    this.waitingForTab = false;
     this.clearTimer();
+    if (this.tabTimer) {
+      clearTimeout(this.tabTimer);
+      this.tabTimer = null;
+    }
     this.stopWatch();
     this.onStatusChange?.(false);
   }
@@ -117,17 +167,15 @@ export class RalphLoop {
     this.stopWatch();
     try {
       this.watcher = watch(dir, { recursive: true }, (_event, filename) => {
-        // Ignore dotfiles/git internals — only care about real source changes
         if (filename && (filename.startsWith(".git/") || filename.startsWith(".git\\"))) return;
         this.fileChangedSinceLastSend = true;
         this.staleCount = 0;
       });
       this.watcher.on("error", () => {
-        // Watcher failed (permissions, etc.) — degrade gracefully, disable stale detection
         this.stopWatch();
       });
     } catch {
-      // fs.watch not supported or dir doesn't exist — continue without watcher
+      // fs.watch not supported or dir doesn't exist
     }
   }
 
@@ -156,7 +204,7 @@ export class RalphLoop {
 
     if (this.iteration >= this.maxIterations) {
       this.deactivate();
-      process.stderr.write(`\x1b[33m[ralph] Max iterations (${this.maxIterations}) reached — stopping\x1b[0m\n`);
+      this.onMaxIterations?.();
       return;
     }
 
@@ -169,9 +217,6 @@ export class RalphLoop {
         this.staleCount++;
         if (this.staleCount >= this.staleLimit) {
           this.deactivate();
-          process.stderr.write(
-            `\x1b[33m[ralph] No file changes for ${this.staleCount} cycles — stopping\x1b[0m\n`
-          );
           return;
         }
       }
@@ -179,34 +224,43 @@ export class RalphLoop {
 
     const explicit = this.getExplicitPrompt();
     if (explicit !== null) {
-      // Script queue or compaction recovery — send real text, then Enter after
-      // a short delay so Claude's UI renders the text before submission
+      // Script queue or compaction recovery — send real text
       this.write(explicit);
       setTimeout(() => this.write("\r"), 150);
-    } else if (this.useTab) {
-      // Tab+Enter: trigger Claude's autosuggestion and accept it
-      this.write("\t");
-      setTimeout(() => this.write("\r"), 200);
     } else {
-      // Default text continuation — split text and Enter
-      this.write(this.continueMsg);
-      setTimeout(() => this.write("\r"), 150);
+      // Default: Tab to trigger autosuggestion, wait for response.
+      // onOutput() filters by content — only printable text counts as a
+      // suggestion, so Tab's own ANSI echo is ignored.
+      this.waitingForTab = true;
+      this.write("\t");
+
+      // If no printable output comes within tabTimeout, nothing to suggest — exit
+      this.tabTimer = setTimeout(() => {
+        if (this.waitingForTab) {
+          this.waitingForTab = false;
+          this.tabTimer = null;
+          this.deactivate();
+          this.onTabEmpty?.();
+        }
+      }, this.tabTimeoutMs);
     }
     this.iteration++;
-    // Timer resets when Claude starts producing output in response
   }
 
-  /** Returns an explicit prompt if one is queued, or null for default continuation */
+  /** Returns an explicit prompt if one is queued, or null for default (tab) */
   private getExplicitPrompt(): string | null {
-    // Script queue takes priority
     if (this.queue.length > 0) {
       return this.queue.shift()!;
     }
 
-    // Compaction recovery — re-inject task context
     if (this.compactionDetected && this.task) {
       this.compactionDetected = false;
       return `Continue the task: ${this.task}`;
+    }
+
+    // Repeating message mode — sends continueMsg every cycle instead of tab
+    if (this.continueMsg) {
+      return this.continueMsg;
     }
 
     return null;

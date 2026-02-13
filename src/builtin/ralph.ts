@@ -1,12 +1,14 @@
 /**
  * Ralph plugin — auto-continue loop for Claudio.
  *
- * Wraps the existing RalphLoop class as a ClaudioPlugin.
- * Pushes status to the bus so other plugins (tmux-status) can observe.
+ * Default mode: Tab to trigger Claude's autosuggestion, Enter to accept.
+ * If Tab produces no suggestion, Ralph deactivates (nothing to do).
+ * Script queue mode: sends explicit prompts in order.
  */
 
 import { readFile } from "node:fs/promises";
 import { RalphLoop } from "../ralph.js";
+import { console as claudioConsole } from "../console.js";
 import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
 
 let ralph: RalphLoop | null = null;
@@ -54,10 +56,7 @@ const plugin: ClaudioPlugin = {
           process.exit(1);
         }
 
-        // Stash the full queue on the bus for init() to pick up
         _ctx.bus.set("ralph.queue", prompts);
-
-        // Rewrite args: --ralph + first prompt as task + passthrough flags
         return ["--ralph", prompts[0], ...passThrough];
       },
     },
@@ -65,10 +64,10 @@ const plugin: ClaudioPlugin = {
 
   flags: [
     { name: "--ralph", type: "boolean", description: "Enable auto-continue for this session", default: false },
-    { name: "--ralph-timeout", type: "number", description: "Idle timeout before auto-continue (default: 3)" },
+    { name: "--ralph-timeout", type: "number", description: "Idle timeout in seconds (default: 3)" },
     { name: "--ralph-max", type: "number", description: "Max iterations before stopping (default: 50)" },
-    { name: "--ralph-msg", type: "string", description: 'Custom continuation message (default: "continue")' },
-    { name: "--ralph-tab", type: "boolean", description: "Use Tab+Enter instead of typing", default: false },
+    { name: "--ralph-msg", type: "string", description: "Custom continue message (default: Tab autosuggestion)" },
+    { name: "--ralph-tab-timeout", type: "number", description: "Ms to wait for tab response (default: 500)" },
     { name: "--ralph-watch", type: "string", description: "Watch dir for file changes (default: cwd)" },
     { name: "--ralph-stale", type: "number", description: "Quit after N idle cycles with no changes (default: 3)" },
   ],
@@ -82,17 +81,13 @@ const plugin: ClaudioPlugin = {
         if (!ctx) return;
         if (ralph) {
           ralph.toggle();
+          claudioConsole.info(ralph.active ? "ralph ON" : "ralph OFF");
         } else {
-          // Create ralph on-the-fly in continue mode
           ralph = new RalphLoop({}, (data: string) => ctx!.write(data));
-          ralph.onStatus((active) => {
-            const label = active ? "\x1b[32m[ralph] ON\x1b[0m" : "\x1b[33m[ralph] OFF\x1b[0m";
-            process.stderr.write(`${label}\n`);
-            pushStatus();
-          });
-          process.stderr.write("\x1b[32m[ralph] ON\x1b[0m\n");
+          wireCallbacks(ralph);
           pushStatus();
           ralph.onOutput(); // start idle timer
+          claudioConsole.info("ralph ON");
         }
       },
     },
@@ -109,7 +104,6 @@ const plugin: ClaudioPlugin = {
     if (!enabled) return;
 
     const queue = (pluginCtx.bus.get("ralph.queue") as string[] | undefined) ?? [];
-    // Find task: it's the arg right after --ralph if it's not a flag
     const ralphIdx = pluginCtx.args.indexOf("--ralph");
     let task: string | undefined;
     if (ralphIdx !== -1 && pluginCtx.args[ralphIdx + 1] && !pluginCtx.args[ralphIdx + 1].startsWith("--")) {
@@ -122,17 +116,12 @@ const plugin: ClaudioPlugin = {
       continueMsg: (flags["--ralph-msg"] as string) ?? (profileRalph.continueMsg as string),
       maxIterations: (flags["--ralph-max"] as number) ?? (profileRalph.maxIterations as number),
       idleTimeout: (flags["--ralph-timeout"] as number) ?? (profileRalph.idleTimeout as number),
+      tabTimeout: (flags["--ralph-tab-timeout"] as number) ?? (profileRalph.tabTimeout as number),
       watchDir: (flags["--ralph-watch"] as string) ?? (profileRalph.watchDir as string),
       staleLimit: (flags["--ralph-stale"] as number) ?? (profileRalph.staleLimit as number),
-      useTab: (flags["--ralph-tab"] as boolean) || (profileRalph.useTab as boolean) || false,
     }, (data: string) => pluginCtx.write(data));
 
-    ralph.onStatus((active) => {
-      const label = active ? "\x1b[32m[ralph] ON\x1b[0m" : "\x1b[33m[ralph] OFF\x1b[0m";
-      process.stderr.write(`${label}\n`);
-      pushStatus();
-    });
-
+    wireCallbacks(ralph);
     pushStatus();
   },
 
@@ -143,18 +132,15 @@ const plugin: ClaudioPlugin = {
   },
 
   onStdin(data) {
-    // Any user keystroke while ralph is active → deactivate
     if (ralph?.active) {
       ralph.deactivate();
     }
-    return data; // pass through
+    return data;
   },
 
   onStdout(data) {
     if (!ralph) return;
-    ralph.onOutput();
-
-    // Push updated status on iteration change
+    ralph.onOutput(data);
     pushStatus();
   },
 
@@ -168,18 +154,26 @@ const plugin: ClaudioPlugin = {
   },
 };
 
+function wireCallbacks(r: RalphLoop): void {
+  r.onStatus(() => pushStatus());
+  r.onMaxIterationsReached(() => {
+    claudioConsole.warn("ralph: max iterations reached");
+  });
+  r.onTabEmptyExit(() => {
+    claudioConsole.info("ralph: no suggestion, exiting");
+  });
+}
+
 function pushStatus(): void {
   if (!ctx) return;
+  const profileRalph = (ctx.bus.get("profile.ralph") as Record<string, unknown>) ?? {};
   const maxIterations = (ctx.flags["--ralph-max"] as number) ??
-    ((ctx.bus.get("profile.ralph") as Record<string, unknown>)?.maxIterations as number) ?? 50;
-  const continueMsg = (ctx.flags["--ralph-msg"] as string) ??
-    ((ctx.bus.get("profile.ralph") as Record<string, unknown>)?.continueMsg as string) ?? "continue";
+    (profileRalph.maxIterations as number) ?? 50;
 
   ctx.bus.set("status.ralph", {
     active: ralph?.active ?? false,
     iteration: ralph?.iteration ?? 0,
     maxIterations,
-    lastMsg: ralph?.active ? continueMsg : undefined,
   });
   ctx.bus.emit("status");
 }

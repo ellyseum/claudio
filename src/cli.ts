@@ -9,6 +9,7 @@ import { HookBridge, ensureBridgeScript } from "./bridge.js";
 import { generateProfilePlugin } from "./plugin-gen.js";
 import { createEventBus } from "./event-bus.js";
 import { discoverBuiltins, sortPlugins, parsePluginFlags, composeHelp } from "./plugin-loader.js";
+import { console as claudioConsole, setConsoleOptions } from "./console.js";
 import type { ClaudioPlugin, PluginContext } from "./plugin-api.js";
 
 async function main() {
@@ -59,6 +60,9 @@ async function main() {
   const cliPluginDirs: string[] = [];
   const remaining: string[] = [];
 
+  // Enable console early so we can log startup
+  setConsoleOptions({ verbose: false });
+
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--claudio-hooks" && args[i + 1]) { configPath = args[++i]; }
@@ -66,13 +70,16 @@ async function main() {
     else if (a === "--claudio-profile" && args[i + 1]) { profile = args[++i]; }
     else if (a === "--claudio-clean") { clean = true; }
     else if (a === "--claudio-no-plugins") { noPlugins = true; }
-    else if (a === "--claudio-debug") { debug = true; }
+    else if (a === "--claudio-debug") { debug = true; setConsoleOptions({ verbose: true }); }
     else if (a === "--claudio-plugin-dir" && args[i + 1]) { cliPluginDirs.push(args[++i]); }
     else { remaining.push(a); }
   }
 
+  if (debug) claudioConsole.debug("Debug mode enabled");
+
   // --- Load and sort plugins ---
   const plugins = sortPlugins(await discoverBuiltins());
+  claudioConsole.debug(`Loaded ${plugins.length} plugins`);
   const bus = createEventBus();
   const profileName = profile ?? "user";
 
@@ -115,12 +122,12 @@ async function main() {
   const config = await loadConfig(configPath);
   for (const hook of config.hooks) hookEngine.add(hook);
 
-  // Capture resume ID from Claude's output → push to bus for tmux
+  // Capture resume ID from Claude's output (shown on session start)
   hookEngine.add({
     name: "capture-resume-id",
-    pattern: /claude\s+(?:--resume|-r)\s+(?:"([^"]+)"|(\S+))/,
+    pattern: /Resuming (?:session|conversation)[:\s]+(\S+)/i,
     handler: async (match) => {
-      bus.set("session.resumeId", match[1] ?? match[2]);
+      bus.set("session.resumeId", match[1]);
       bus.emit("status");
     },
   });
@@ -133,6 +140,7 @@ async function main() {
   const bridge = new HookBridge();
   if (debug) bridge.setDebug(true);
   await bridge.start();
+  claudioConsole.debug(`Bridge started on ${bridge.socketPath}`);
 
   const bridgeScriptPath = await ensureBridgeScript();
   const tempPluginDir = await generateProfilePlugin(profileName, bridgeScriptPath);
@@ -151,10 +159,14 @@ async function main() {
   }
 
   // --- Init plugins (in sorted order) ---
+  // Each plugin gets its own context with frozen flags — shared reference
+  // caused later plugins to overwrite earlier plugins' flags.
+  const pluginContexts = new Map<string, PluginContext>();
   for (const p of plugins) {
     const flags = perPlugin.get(p.name) ?? {};
-    pluginCtx.flags = flags;
-    if (p.init) await p.init(pluginCtx);
+    const pCtx: PluginContext = { ...pluginCtx, flags };
+    pluginContexts.set(p.name, pCtx);
+    if (p.init) await p.init(pCtx);
   }
 
   // --- Build keybinding map from all plugins ---
@@ -201,7 +213,7 @@ async function main() {
     if (str === "\x18") { claude.kill("SIGTERM"); return; }
 
     // Check plugin keybindings
-    const kb = keybindingMap.get(str!);
+    const kb = keybindingMap.get(str);
     if (kb) { kb(); return; }
 
     // Run through plugin onStdin pipeline
@@ -238,12 +250,16 @@ async function main() {
     }
 
     await bridge.stop();
+    claudioConsole.debug(`Exit code: ${code}`);
     process.exit(code);
   });
 
   // --- Signals ---
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.on(signal, () => claude.kill(signal));
+    process.on(signal, () => {
+      claudioConsole.info(`Received ${signal}`);
+      claude.kill(signal);
+    });
   }
 
   claude.spawn();
@@ -346,6 +362,6 @@ async function handlePluginCommand(args: string[]): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("claudeio:", err.message);
+  claudioConsole.error(err.message);
   process.exit(1);
 });

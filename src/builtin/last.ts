@@ -7,6 +7,7 @@
  * auto-select the top (most recent) conversation.
  */
 
+import { console as claudioConsole } from "../console.js";
 import type { ClaudioPlugin } from "../plugin-api.js";
 
 // Strip ANSI escapes (CSI, OSC, simple escapes) + control chars
@@ -55,6 +56,7 @@ const plugin: ClaudioPlugin = {
       const w = write;
       write = null;
       buf = "";
+      claudioConsole.debug("Resume picker detected, auto-selecting");
       setTimeout(() => w("\r"), 150);
     }
   },
