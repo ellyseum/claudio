@@ -1,0 +1,34 @@
+{
+  "name": "claudio",
+  "version": "0.1.0",
+  "description": "Claude's cooler Spanish cousin. PTY wrapper that adds custom hooks and I/O interception to Claude Code.",
+  "type": "module",
+  "bin": {
+    "claudio": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/cli.js"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "pty",
+    "hooks",
+    "wrapper",
+    "multi-repo"
+  ],
+  "author": {
+    "name": "Ellyseum",
+    "email": "jocelyn@ellyseum.dev"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "node-pty": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

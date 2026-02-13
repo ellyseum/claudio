@@ -1,0 +1,273 @@
+import { readFile, writeFile as fsWriteFile, mkdir, symlink, readdir, copyFile, unlink } from "node:fs/promises";
+import { existsSync, readFileSync, lstatSync } from "node:fs";
+import path from "node:path";
+import os from "node:os";
+
+/** Minimum env vars needed for a functional shell + Claude session */
+const CLEAN_DEFAULTS = ["PATH", "HOME", "TERM", "SHELL", "USER", "LANG", "LC_ALL"];
+
+/** Files to exclude from the profile symlink mirror when not using login auth */
+const AUTH_FILES = [".credentials.json"];
+
+/** Files that get COPIED (not symlinked) so claudio can modify them */
+const COPY_FILES = ["settings.json"];
+
+export interface Profile {
+  /** Path to env file to source (supports ~ for home dir) */
+  envFile?: string;
+  /** Inline env vars to set */
+  env?: Record<string, string>;
+  /** If true, start with minimal env instead of inheriting process.env */
+  clean?: boolean;
+  /** Extra env var names to pass through in clean mode (on top of CLEAN_DEFAULTS) */
+  passthrough?: string[];
+  /** If true, strip login credentials from the Claude config dir (default: true when envFile is set) */
+  noLogin?: boolean;
+
+  // Claude CLI args as JSON keys
+  /** Model to use (e.g. "opus", "sonnet", "haiku") */
+  model?: string;
+  /** Skip permission prompts */
+  skipPermissions?: boolean;
+  /** Enable verbose output */
+  verbose?: boolean;
+  /** Continue most recent conversation */
+  continue?: boolean;
+  /** Resume a specific session by ID */
+  resume?: string;
+  /** Additional raw args to pass to claude */
+  args?: string[];
+}
+
+/** Map profile JSON keys to claude CLI flags */
+export function profileToClaudeArgs(profile: Profile): string[] {
+  const args: string[] = [];
+  if (profile.model) args.push("--model", profile.model);
+  if (profile.skipPermissions) args.push("--dangerously-skip-permissions");
+  if (profile.verbose) args.push("--verbose");
+  if (profile.continue) args.push("--continue");
+  if (profile.resume) args.push("--resume", profile.resume);
+  if (profile.args) args.push(...profile.args);
+  return args;
+}
+
+export interface ProfilesConfig {
+  default?: string;
+  [name: string]: Profile | string | undefined;
+}
+
+const CLAUDIO_HOME = path.join(os.homedir(), ".claudio");
+const CONFIG_FILE = path.join(CLAUDIO_HOME, "profiles.json");
+
+const DEFAULT_PROFILES: ProfilesConfig = {
+  user: {},
+  api: { envFile: "~/.secrets/anthropic.env" },
+};
+
+function expandHome(p: string): string {
+  return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+/** Parse a KEY=VALUE env file. Ignores comments, blank lines, and export prefixes. */
+function parseEnvFile(content: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const line of content.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    // Strip optional "export " prefix
+    const stripped = trimmed.startsWith("export ") ? trimmed.slice(7) : trimmed;
+    const eq = stripped.indexOf("=");
+    if (eq === -1) continue;
+    const key = stripped.slice(0, eq).trim();
+    let value = stripped.slice(eq + 1).trim();
+    // Strip surrounding quotes
+    if ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
+/** Load profiles config, creating default if it doesn't exist. */
+async function loadProfilesConfig(): Promise<ProfilesConfig> {
+  if (existsSync(CONFIG_FILE)) {
+    const raw = await readFile(CONFIG_FILE, "utf-8");
+    return JSON.parse(raw) as ProfilesConfig;
+  }
+  // Create default config
+  await mkdir(CLAUDIO_HOME, { recursive: true });
+  const content = JSON.stringify(DEFAULT_PROFILES, null, 2) + "\n";
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(CONFIG_FILE, content);
+  return DEFAULT_PROFILES;
+}
+
+export interface ResolvedProfile {
+  /** Env vars to pass to the spawned process */
+  env: Record<string, string>;
+  /** Whether to use clean mode (minimal base env) */
+  clean: boolean;
+  /** Claude CLI args derived from profile settings */
+  claudeArgs: string[];
+}
+
+/** Resolve a profile name (or the default) to env vars for the spawned process. */
+export async function resolveProfile(name?: string, cleanOverride?: boolean): Promise<ResolvedProfile> {
+  const profiles = await loadProfilesConfig();
+  const defaultName = typeof profiles.default === "string" ? profiles.default : "user";
+  const resolvedName = name ?? defaultName;
+  const profile = profiles[resolvedName];
+  if (!profile || typeof profile === "string") {
+    const available = Object.keys(profiles).filter(k => k !== "default").join(", ");
+    throw new Error(`Unknown profile "${resolvedName}". Available: ${available}`);
+  }
+
+  const isClean = cleanOverride ?? profile.clean ?? false;
+
+  // In clean mode, start with only whitelisted vars from process.env
+  // In normal mode, start empty (process.env gets spread in pty.ts)
+  const env: Record<string, string> = {};
+
+  if (isClean) {
+    const allowed = new Set([...CLEAN_DEFAULTS, ...(profile.passthrough ?? [])]);
+    for (const key of allowed) {
+      if (process.env[key]) {
+        env[key] = process.env[key]!;
+      }
+    }
+  }
+
+  // Load env file if specified
+  if (profile.envFile) {
+    const filePath = expandHome(profile.envFile);
+    if (!existsSync(filePath)) {
+      throw new Error(`Profile "${name}" envFile not found: ${profile.envFile}`);
+    }
+    const content = await readFile(filePath, "utf-8");
+    Object.assign(env, parseEnvFile(content));
+  }
+
+  // Merge inline env vars (override file vars)
+  if (profile.env) {
+    Object.assign(env, profile.env);
+  }
+
+  // If this profile strips login auth, assemble a config dir without credentials
+  const stripLogin = profile.noLogin ?? !!profile.envFile;
+  if (stripLogin) {
+    const configDir = await assembleConfigDir(resolvedName);
+    env.CLAUDE_CONFIG_DIR = configDir;
+  }
+
+  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile) };
+}
+
+/**
+ * Assemble a profile-specific Claude config dir by symlinking from ~/.claude/.
+ * Excludes auth files (like .credentials.json) so API-key profiles don't conflict.
+ * Returns the path to the assembled config dir.
+ */
+async function assembleConfigDir(profileName: string): Promise<string> {
+  const claudeDir = path.join(os.homedir(), ".claude");
+  const profileDir = path.join(CLAUDIO_HOME, "profiles", profileName);
+
+  await mkdir(profileDir, { recursive: true });
+
+  const exclude = new Set(AUTH_FILES);
+  const entries = await readdir(claudeDir);
+
+  const copy = new Set(COPY_FILES);
+
+  // Add missing symlinks/copies, leave existing files untouched
+  for (const entry of entries) {
+    if (exclude.has(entry)) continue;
+    const link = path.join(profileDir, entry);
+    if (existsSync(link)) {
+      // If it was a symlink but should be a copy, replace it
+      if (copy.has(entry) && lstatSync(link).isSymbolicLink()) {
+        await unlink(link);
+      } else {
+        continue;
+      }
+    }
+    const target = path.join(claudeDir, entry);
+    if (copy.has(entry)) {
+      await copyFile(target, link);
+    } else {
+      await symlink(target, link);
+    }
+  }
+
+  // Seed .claude.json with onboarding complete so Claude doesn't show the welcome wizard
+  const stateFile = path.join(profileDir, ".claude.json");
+  if (existsSync(stateFile)) {
+    const data = JSON.parse(readFileSync(stateFile, "utf-8"));
+    if (!data.hasCompletedOnboarding || !data.theme) {
+      data.hasCompletedOnboarding = true;
+      data.theme = data.theme ?? "dark";
+      await fsWriteFile(stateFile, JSON.stringify(data, null, 2));
+    }
+  } else {
+    await fsWriteFile(stateFile, JSON.stringify({ hasCompletedOnboarding: true, theme: "dark" }, null, 2));
+  }
+
+  return profileDir;
+}
+
+/** Hook events claudio registers for in Claude's hook system */
+const CLAUDIO_HOOK_EVENTS = ["PreToolUse", "PostToolUse", "Notification", "Stop"];
+
+/**
+ * Inject claudio bridge hooks into a profile's settings.json.
+ * Reads the existing hooks, preserves them, and adds claudio hooks alongside.
+ * Claudio hooks call `claudio-hook <event>` which connects to the unix socket.
+ */
+export async function injectBridgeHooks(profileName: string, bridgeScriptPath: string): Promise<void> {
+  const settingsPath = path.join(CLAUDIO_HOME, "profiles", profileName, "settings.json");
+  if (!existsSync(settingsPath)) return;
+
+  const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
+  if (!settings.hooks) settings.hooks = {};
+
+  for (const event of CLAUDIO_HOOK_EVENTS) {
+    if (!settings.hooks[event]) settings.hooks[event] = [];
+
+    // Don't double-add if already injected
+    const alreadyInjected = settings.hooks[event].some(
+      (h: any) => h.hooks?.some((hh: any) => hh.command?.includes("claudio-hook"))
+    );
+    if (alreadyInjected) continue;
+
+    settings.hooks[event].push({
+      matcher: "",
+      hooks: [{
+        type: "command",
+        command: `${bridgeScriptPath} ${event}`,
+      }],
+    });
+  }
+
+  await fsWriteFile(settingsPath, JSON.stringify(settings, null, 2));
+}
+
+/** List available profile names and which is default. */
+export async function listProfiles(): Promise<{ profiles: string[]; default: string }> {
+  const config = await loadProfilesConfig();
+  const defaultName = typeof config.default === "string" ? config.default : "user";
+  const profiles = Object.keys(config).filter(k => k !== "default" && typeof config[k] !== "string");
+  return { profiles, default: defaultName };
+}
+
+/** Set the default profile name. */
+export async function setDefaultProfile(name: string): Promise<void> {
+  const config = await loadProfilesConfig();
+  if (!config[name] || typeof config[name] === "string") {
+    const available = Object.keys(config).filter(k => k !== "default" && typeof config[k] !== "string").join(", ");
+    throw new Error(`Unknown profile "${name}". Available: ${available}`);
+  }
+  config.default = name;
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(CONFIG_FILE, JSON.stringify(config, null, 2) + "\n");
+}
