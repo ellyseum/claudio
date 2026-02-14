@@ -73,7 +73,7 @@ describe("module imports", () => {
 
   it("can import bridge", async () => {
     const mod = await import("./bridge.js");
-    expect(mod.HookBridge).toBeDefined();
+    expect(mod.HookRouter).toBeDefined();
     expect(mod.generateBridgeScript).toBeDefined();
     expect(mod.ensureBridgeScript).toBeDefined();
   });

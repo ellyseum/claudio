@@ -5,7 +5,7 @@ import { HookEngine } from "./hooks.js";
 import { loadConfig } from "./config.js";
 import { assembleMemory } from "./identity.js";
 import { listProfiles, setDefaultProfile, loadProfilesConfig, type Profile } from "./profiles.js";
-import { HookBridge, ensureBridgeScript, type BridgeHandler } from "./bridge.js";
+import { HookRouter, ensureBridgeScript, type BridgeHandler } from "./bridge.js";
 import { generateProfilePlugin } from "./plugin-gen.js";
 import { createEventBus } from "./event-bus.js";
 import { discoverBuiltins, sortPlugins, parsePluginFlags, composeHelp } from "./plugin-loader.js";
@@ -164,8 +164,6 @@ async function main() {
       // Inject flags for web-server to reuse same port/token
       remaining.push("--web-port", String(hotReloadSnapshot.web.port));
       remaining.push("--web-token", hotReloadSnapshot.web.token);
-      if (hotReloadSnapshot.web.certPath) remaining.push("--web-tls-cert", hotReloadSnapshot.web.certPath);
-      if (hotReloadSnapshot.web.keyPath) remaining.push("--web-tls-key", hotReloadSnapshot.web.keyPath);
       profile = hotReloadSnapshot.profile;
       if (hotReloadSnapshot.identity) identity = hotReloadSnapshot.identity;
       if (hotReloadSnapshot.debug) { debug = true; setConsoleOptions({ verbose: true }); }
@@ -178,6 +176,11 @@ async function main() {
   claudioConsole.debug(`Loaded ${plugins.length} plugins`);
   const bus = createEventBus();
   const profileName = profile ?? "user";
+
+  // Restore hot-reload auto-continue data from snapshot → bus (before plugin init)
+  if (hotReloadSnapshot?.autoContinueSessions?.length) {
+    bus.set("hot-reload.autoContinueSessions", hotReloadSnapshot.autoContinueSessions);
+  }
 
   // Build shared PluginContext (write is late-bound)
   let claudeWrite: (data: string) => void = () => {};
@@ -260,20 +263,18 @@ async function main() {
     },
   });
 
-  // --- Bridge (unix socket IPC) ---
-  const bridge = new HookBridge();
-  if (debug) bridge.setDebug(true);
-  await bridge.start();
-  claudioConsole.debug(`Bridge started on ${bridge.socketPath}`);
+  // --- Hook router (HTTP-based, served by web-server plugin) ---
+  const hookRouter = new HookRouter();
+  bus.set("web.hookRouter", hookRouter);
 
   const bridgeScriptPath = await ensureBridgeScript();
   const tempPluginDir = await generateProfilePlugin(profileName, bridgeScriptPath);
 
-  // Core bridge handler — tells each Claude session who/where it is
-  bridge.on("SessionStart", async () => {
+  // Core hook handler — tells each Claude session who/where it is
+  // This context is injected as a system-reminder at session start.
+  hookRouter.on("SessionStart", async () => {
     const mgr = bus.get("sessions.manager") as SessionManager | undefined;
     const webUrl = bus.get("web.url") as string | undefined;
-    const webToken = bus.get("web.token") as string | undefined;
 
     const lines: string[] = [
       `Hola, soy Claudio. You are running inside a Claudio PTY wrapper.`,
@@ -282,21 +283,28 @@ async function main() {
 
     if (mgr) {
       const sessionList = mgr.list();
-      const activeSession = mgr.active;
-      lines.push(`Session: "${mgr.activeId}" (${sessionList.filter(s => !s.exited).length} active, ${sessionList.length} total)`);
-      if (sessionList.length > 1) {
-        const others = sessionList
-          .filter(s => s.id !== mgr.activeId)
-          .map(s => `${s.id}${s.exited ? " (exited)" : ""}`)
-          .join(", ");
-        lines.push(`Other sessions: ${others}`);
-      }
+      const liveCount = sessionList.filter(s => !s.exited).length;
+      lines.push(`Session: "${mgr.activeId}" (${liveCount} active, ${sessionList.length} total)`);
     }
 
     if (identity) lines.push(`Identity: "${identity}"`);
-    if (webUrl) lines.push(`Web UI: ${webUrl}/#token=${webToken ?? ""}`);
 
-    return { exitCode: 0, output: lines.join("\n") };
+    // MCP tools documentation — teaches Claude how to use Claudio
+    if (webUrl) {
+      lines.push("");
+      lines.push("## Claudio MCP Tools");
+      lines.push("You have 6 MCP tools from the `claudio` server for cross-session control:");
+      lines.push("- **chat** — Send a prompt to another session (by name or ID). Use this to coordinate with other Claude instances.");
+      lines.push("- **sessions** — List all sessions, create new ones, switch active session, or kill a session.");
+      lines.push("- **state** — Read/write key-value state on Claudio's EventBus. Shared across all sessions and plugins.");
+      lines.push("- **model** — Switch the LLM model for a session (e.g., opus, sonnet, haiku).");
+      lines.push("- **mode** — Switch Claude's permission mode (e.g., default, acceptEdits, bypassPermissions).");
+      lines.push("- **reload** — Trigger Claudio hot reload (Layer A: web refresh, B: session resume, C: full restart).");
+      lines.push("");
+      lines.push("These tools reconnect automatically if Claudio restarts — no action needed on your end.");
+    }
+
+    return { exitCode: 0, output: lines.join("\n") }; // v2: timing fix verified
   });
 
   // Register plugin bridge handlers — compose multiple handlers per event
@@ -310,10 +318,10 @@ async function main() {
   }
   for (const [event, handlers] of handlersByEvent) {
     if (handlers.length === 1) {
-      bridge.on(event, handlers[0]);
+      hookRouter.on(event, handlers[0]);
     } else {
       // Compose: call all, use most restrictive exit code, concat output
-      bridge.on(event, async (req) => {
+      hookRouter.on(event, async (req) => {
         let exitCode = 0;
         const outputs: string[] = [];
         for (const h of handlers) {
@@ -366,7 +374,6 @@ async function main() {
     cwd: sessionCwd,
     defaultProfile: profileName,
     sharedPluginArgs: pluginArgs,
-    bridgeSocketPath: bridge.socketPath,
     sharedEnv,
   });
 
@@ -454,7 +461,6 @@ async function main() {
       for (let i = plugins.length - 1; i >= 0; i--) {
         await plugins[i].destroy?.();
       }
-      await bridge.stop();
     } catch { /* swallow — we're exiting anyway */ }
 
     clearTimeout(safetyTimer);
@@ -538,7 +544,6 @@ async function main() {
       await plugins[i].destroy?.();
     }
 
-    await bridge.stop();
     clearTimeout(safetyTimer);
     process.exit(code);
   });

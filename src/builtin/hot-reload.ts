@@ -8,14 +8,22 @@
  * Gated by --dev flag. Does nothing without it.
  */
 
-import { watch, readFileSync, readdirSync, statSync, type FSWatcher } from "node:fs";
+import { watch, readFileSync, readdirSync, statSync, appendFileSync, type FSWatcher } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+// ── Debug file logger (survives Layer C restarts) ───────────
+const HR_LOG = "/tmp/claudio-hot-reload.log";
+function hrLog(msg: string): void {
+  const ts = new Date().toISOString();
+  try { appendFileSync(HR_LOG, `[${ts}] ${msg}\n`); } catch { /* ignore */ }
+}
 import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
 import type { SessionManager } from "../session.js";
 import { saveSnapshot, SNAPSHOT_PATH, type SaveExtras } from "../snapshot.js";
 import { console as claudioConsole } from "../console.js";
+import { showToast } from "../tmux.js";
 
 // ── File categorization ─────────────────────────────────────
 
@@ -140,6 +148,7 @@ let pluginDebug = false;
 function triggerWebRefresh(): void {
   if (!ctx) return;
   claudioConsole.info("[hot-reload] Layer A: refreshing web clients");
+  showToast({ message: "\x1b[33m↻ Web refresh\x1b[0m", durationMs: 2000 });
   ctx.bus.emit("hot-reload.web");
 }
 
@@ -156,9 +165,24 @@ async function triggerSessionReload(): Promise<void> {
   }
 
   claudioConsole.info("[hot-reload] Layer B: restarting all sessions with --resume");
+  showToast({ message: "\x1b[33m↻ Hot reload: reconnecting sessions…\x1b[0m", durationMs: 8000 });
+  hrLog("Layer B: triggerSessionReload() called");
+
+  const sessionList = manager.list().filter(s => !s.exited);
+
+  // Snapshot which sessions are currently active (have spinners/tool execution)
+  // BEFORE we kill them. Only active sessions get auto-continued.
+  const wasActive = new Set<string>();
+  for (const info of sessionList) {
+    const isActive = info.id === manager.activeId;
+    const activity = isActive
+      ? ctx.bus.get("session.activity")
+      : (ctx.bus.get(`sessions.${info.id}.state`) as Record<string, unknown> | undefined)?.activity;
+    if (activity != null) wasActive.add(info.id);
+  }
+  hrLog(`Layer B: ${sessionList.length} sessions, ${wasActive.size} active: ${[...wasActive].join(", ")}`);
 
   // Sequential — one at a time to avoid races
-  const sessionList = manager.list().filter(s => !s.exited);
   for (const info of sessionList) {
     const session = manager.sessions.get(info.id);
     if (!session) continue;
@@ -220,10 +244,104 @@ async function triggerSessionReload(): Promise<void> {
       }
 
       claudioConsole.info(`[hot-reload] Session "${info.id}" restarted`);
+      if (isActive) {
+        showToast({ message: "\x1b[32m✓ Reconnected\x1b[0m", durationMs: 3000 });
+      }
+
+      // Auto-continue only sessions that were actively working before reload
+      if (wasActive.has(info.id) && ctx) {
+        hrLog(`Layer B: session "${info.id}" was active — scheduling auto-continue`);
+        scheduleAutoContinue(info.id, newSession, isActive, ctx);
+      }
     } catch (err: unknown) {
       claudioConsole.error(`[hot-reload] Failed to restart "${info.id}": ${err instanceof Error ? err.message : "unknown"}`);
     }
   }
+}
+
+/**
+ * After a hot-reload respawn, wait for the session to reach idle state
+ * then send a continuation prompt. Only fires if Claude was actively working
+ * before the reload — idle sessions just reconnect silently.
+ */
+function scheduleAutoContinue(
+  sessionId: string,
+  session: { pty: { write: (data: string) => void } },
+  isActive: boolean,
+  pluginCtx: PluginContext,
+): void {
+  const PROMPT = "Continue from where you left off.";
+  const SETTLE_MS = 1000;  // wait 1s of stable idle before sending
+  const MAX_WAIT_MS = 30000; // give up after 30s
+
+  hrLog(`scheduleAutoContinue("${sessionId}", isActive=${isActive})`);
+
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  let fired = false;
+
+  const cleanup = () => {
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+    if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+    pluginCtx.bus.off("session", onSessionEvent);
+  };
+
+  const fire = () => {
+    if (fired) return;
+    fired = true;
+    cleanup();
+    hrLog(`FIRING auto-continue for "${sessionId}" — writing prompt to PTY`);
+    claudioConsole.info(`[hot-reload] Auto-continue: submitting prompt to "${sessionId}"`);
+    // Write text first, then send \r after delay — same pattern as ralph.
+    // After Layer C restart, Claude needs more time to initialize readline.
+    // 500ms gives --resume sessions time to fully load before enter.
+    session.pty.write(PROMPT);
+    hrLog(`FIRED text write for "${sessionId}" — scheduling \\r in 500ms`);
+    setTimeout(() => {
+      hrLog(`SENDING \\r to "${sessionId}"`);
+      session.pty.write("\r");
+    }, 500);
+  };
+
+  const isIdle = (): boolean => {
+    if (isActive) {
+      const activity = pluginCtx.bus.get("session.activity");
+      const blocking = pluginCtx.bus.get("session.blocking");
+      return activity == null && !blocking;
+    }
+    // Background session: check per-session state
+    const state = pluginCtx.bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
+    return state?.activity == null && !state?.blocking;
+  };
+
+  const resetSettle = () => {
+    if (settleTimer) clearTimeout(settleTimer);
+    if (isIdle()) {
+      settleTimer = setTimeout(fire, SETTLE_MS);
+    } else {
+      settleTimer = null;
+    }
+  };
+
+  const onSessionEvent = () => {
+    if (fired) return;
+    resetSettle();
+  };
+
+  // Listen for session state changes
+  pluginCtx.bus.on("session", onSessionEvent);
+
+  // Safety: give up after MAX_WAIT_MS
+  maxTimer = setTimeout(() => {
+    if (!fired) {
+      hrLog(`TIMEOUT: auto-continue gave up after ${MAX_WAIT_MS}ms for "${sessionId}"`);
+      claudioConsole.warn(`[hot-reload] Auto-continue: timeout waiting for idle in "${sessionId}"`);
+      cleanup();
+    }
+  }, MAX_WAIT_MS);
+
+  // Start the settle timer immediately in case session is already idle
+  resetSettle();
 }
 
 /** Exit code that tells the shell supervisor to respawn the engine. */
@@ -234,8 +352,11 @@ function triggerSelfReload(): void {
   reloading = true;
 
   claudioConsole.info("[hot-reload] Layer C: restarting engine (shell will respawn)");
+  showToast({ message: "\x1b[35m↻ Engine restart…\x1b[0m", durationMs: 5000 });
+  hrLog("Layer C: triggerSelfReload() called");
 
   const manager = ctx.bus.get("sessions.manager") as SessionManager | undefined;
+
   if (!manager) {
     claudioConsole.error("[hot-reload] Layer C: no session manager, falling back to Layer B");
     reloading = false;
@@ -243,14 +364,31 @@ function triggerSelfReload(): void {
     return;
   }
 
+  // Per-session activity check: find which sessions were actively working.
+  // These get saved in the snapshot (not bus — bus doesn't survive restart).
+  const activeSessions: string[] = [];
+  for (const info of manager.list().filter(s => !s.exited)) {
+    const isActive = info.id === manager.activeId;
+    const activity = isActive
+      ? ctx.bus.get("session.activity")
+      : (ctx.bus.get(`sessions.${info.id}.state`) as Record<string, unknown> | undefined)?.activity;
+    if (activity != null) {
+      activeSessions.push(info.id);
+    }
+  }
+  hrLog(`Layer C: ${activeSessions.length} active sessions: ${activeSessions.join(", ") || "(none)"}`);
+
   const extras: SaveExtras = {
     profile: pluginProfile,
     identity: pluginIdentity,
     debug: pluginDebug,
+    autoContinueSessions: activeSessions.length > 0 ? activeSessions : undefined,
   };
 
   try {
+    hrLog(`Layer C: saving snapshot with autoContinueSessions=${JSON.stringify(extras.autoContinueSessions)}`);
     saveSnapshot(manager, ctx.bus, extras);
+    hrLog(`Layer C: snapshot saved to ${SNAPSHOT_PATH}`);
     claudioConsole.info(`[hot-reload] Snapshot saved to ${SNAPSHOT_PATH}`);
   } catch (err: unknown) {
     claudioConsole.error(`[hot-reload] Snapshot failed: ${err instanceof Error ? err.message : "unknown"}, falling back to Layer B`);
@@ -300,9 +438,13 @@ function onFileChange(filename: string | null): void {
     if (!rawLevel) return;
 
     // Content-hash check: re-categorize only files whose content actually changed
+    hrLog(`debounce fired: rawLevel=${rawLevel}, ${changedFiles.size} files: ${[...changedFiles].join(", ")}`);
     let effectiveLevel: ReloadLevel | null = null;
+    const actuallyChanged: string[] = [];
+    const unchanged: string[] = [];
     for (const file of changedFiles) {
-      if (!contentChanged(file)) continue; // tsc re-wrote same bytes, skip
+      if (!contentChanged(file)) { unchanged.push(file); continue; } // tsc re-wrote same bytes, skip
+      actuallyChanged.push(file);
       const fileLevel = categorizeChange(file);
       if (!fileLevel) continue;
       if (!effectiveLevel || LEVEL_PRIORITY[fileLevel] > LEVEL_PRIORITY[effectiveLevel]) {
@@ -311,10 +453,12 @@ function onFileChange(filename: string | null): void {
     }
 
     if (!effectiveLevel) {
+      hrLog(`SKIPPED: all ${changedFiles.size} files had identical content: ${unchanged.join(", ")}`);
       claudioConsole.info("[hot-reload] All changed files had identical content, skipping reload");
       return;
     }
 
+    hrLog(`TRIGGERING: level=${effectiveLevel} (raw=${rawLevel}), changed=${actuallyChanged.join(", ")}, unchanged=${unchanged.join(", ")}`);
     claudioConsole.info(`[hot-reload] Content changes detected, effective level: ${effectiveLevel} (raw: ${rawLevel})`);
 
     // Apply flag constraints
@@ -362,8 +506,68 @@ const plugin: ClaudioPlugin = {
     ctx = pluginCtx;
     webOnly = pluginCtx.flags["--dev-web-only"] === true;
     noSelf = pluginCtx.flags["--dev-no-self"] === true;
+
     pluginProfile = pluginCtx.profile;
     pluginDebug = pluginCtx.flags["--claudio-debug"] === true;
+
+    // After Layer C restart: check which sessions were marked for auto-continue.
+    // core.ts restores snapshot.autoContinueSessions → bus before plugin init.
+    const autoContinueSessions = pluginCtx.bus.get("hot-reload.autoContinueSessions") as string[] | undefined;
+    hrLog(`init(): autoContinueSessions = ${JSON.stringify(autoContinueSessions)}`);
+    if (autoContinueSessions && autoContinueSessions.length > 0) {
+      pluginCtx.bus.set("hot-reload.autoContinueSessions", undefined);
+      claudioConsole.info(`[hot-reload] Layer C restore: ${autoContinueSessions.length} session(s) to auto-continue`);
+      hrLog(`init(): will auto-continue: ${autoContinueSessions.join(", ")}`);
+
+      // Track which sessions we've handled
+      const remaining = new Set(autoContinueSessions);
+
+      // Poll for sessions to appear (snapshot restores them async)
+      let attempts = 0;
+      const interval = setInterval(() => {
+        attempts++;
+        if (attempts > 60 || remaining.size === 0) { // 30s max or all done
+          clearInterval(interval);
+          if (remaining.size > 0) {
+            hrLog(`init(): TIMEOUT — never found sessions: ${[...remaining].join(", ")}`);
+            claudioConsole.warn(`[hot-reload] Layer C auto-continue: timed out for: ${[...remaining].join(", ")}`);
+          }
+          return;
+        }
+
+        const manager = pluginCtx.bus.get("sessions.manager") as SessionManager | undefined;
+        if (!manager) { if (attempts <= 3) hrLog(`init(): poll #${attempts} — no session manager yet`); return; }
+
+        for (const sessionId of [...remaining]) {
+          const session = manager.sessions.get(sessionId);
+          if (!session || (session as unknown as { exitCode?: number }).exitCode !== undefined) continue;
+
+          // Session is up — schedule auto-continue
+          remaining.delete(sessionId);
+          const isActive = sessionId === manager.activeId;
+          hrLog(`init(): poll #${attempts} — session "${sessionId}" is up (active=${isActive}), scheduling auto-continue`);
+          claudioConsole.info(`[hot-reload] Layer C restore: session "${sessionId}" is up, scheduling auto-continue`);
+          scheduleAutoContinue(sessionId, session, isActive, pluginCtx);
+        }
+
+        if (remaining.size === 0) clearInterval(interval);
+      }, 500);
+    } else {
+      hrLog("init(): no sessions marked for auto-continue");
+    }
+
+    // Manual test trigger: set "hot-reload.testAutoContinue" on bus to fire auto-continue
+    pluginCtx.bus.on("hot-reload", () => {
+      const testFlag = pluginCtx.bus.get("hot-reload.testAutoContinue") as boolean;
+      if (!testFlag) return;
+      pluginCtx.bus.set("hot-reload.testAutoContinue", false);
+      hrLog("TEST TRIGGER: manually firing auto-continue");
+      const manager = pluginCtx.bus.get("sessions.manager") as SessionManager | undefined;
+      if (!manager?.activeId) { hrLog("TEST TRIGGER: no active session"); return; }
+      const session = manager.sessions.get(manager.activeId);
+      if (!session) { hrLog("TEST TRIGGER: session not found"); return; }
+      scheduleAutoContinue(manager.activeId, session, true, pluginCtx);
+    });
 
     // Resolve dist/ directory from current file location
     // In dist: dist/builtin/hot-reload.js → go up 2 levels = dist/

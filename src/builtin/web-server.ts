@@ -1,23 +1,20 @@
 /**
  * Web Server plugin — HTTP/WS terminal UI with MCP and hot reload support.
  *
- * Starts unconditionally (infrastructure, not opt-in) on auto-probed port:
+ * Single plain HTTP server on 127.0.0.1 (loopback only), auto-probed port 3100-3199:
  * - Serves a single-page xterm.js terminal at /
  * - Exposes REST API for session management at /api/*
+ * - Hook endpoint for bridge.js at /api/hooks/:event
+ * - MCP endpoint at /mcp
  * - Provides per-session terminal WS at /ws/terminal/:id
  * - Pushes structured events via WS at /ws/events
  *
- * After bind, injects MCP server config into the generated plugin so
- * Claude gets remote control tools (chat, sessions, state, model, mode, reload)
- * with zero setup.
- *
  * Auth: bearer token (auto-generated or --web-token).
- * TLS: --web-tls-cert / --web-tls-key (falls back to plain HTTP).
  * Disable: --no-web (escape hatch).
+ * Remote access: use ngrok or similar tunnel.
  */
 
 import { createServer as createHttpServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createServer as createHttpsServer } from "node:https";
 import { readFileSync, writeFileSync, unlinkSync, mkdirSync } from "node:fs";
 import { randomBytes, timingSafeEqual, scryptSync } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -26,6 +23,7 @@ import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
 import type { SessionManager, Session, SessionInfo } from "../session.js";
+import type { HookRouter } from "../bridge.js";
 import { ClaudioTerminal } from "./terminal.js";
 import type { RecipeExecutor } from "../recipes/engine.js";
 import type { AuditLogger } from "../audit.js";
@@ -399,6 +397,30 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // Vapi webhook — public (Vapi needs to reach it without a bearer token)
   if (pathname === "/api/webhooks/vapi" && req.method === "POST") {
     await handleVapiWebhook(req, res);
+    return;
+  }
+
+  // POST /api/hooks/:event — hook endpoint for bridge.js
+  const hookMatch = pathname.match(/^\/api\/hooks\/([^/]+)$/);
+  if (hookMatch && req.method === "POST") {
+    if (!checkToken(req)) { json(res, 401, { error: "Unauthorized" }); return; }
+    const event = decodeURIComponent(hookMatch[1]);
+    const router = ctx?.bus.get("web.hookRouter") as HookRouter | undefined;
+    if (!router) { json(res, 503, { error: "Hook router not available" }); return; }
+    try {
+      const raw = await readBody(req);
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(raw); } catch { /* empty body is ok */ }
+      const hookReq = {
+        event,
+        tool: typeof body.tool === "string" ? body.tool : undefined,
+        input: typeof body.input === "string" ? body.input : undefined,
+      };
+      const resp = await router.handleHook(event, hookReq);
+      json(res, 200, resp);
+    } catch {
+      json(res, 200, { exitCode: 0 });
+    }
     return;
   }
 
@@ -1128,8 +1150,6 @@ const plugin: ClaudioPlugin = {
     { name: "--no-web", type: "boolean", description: "Disable web server entirely", default: false },
     { name: "--web-port", type: "number", description: "Web server port (auto-probed 3100-3199 if omitted)" },
     { name: "--web-token", type: "string", description: "Auth token (auto-generated if omitted)" },
-    { name: "--web-tls-cert", type: "string", description: "TLS certificate path" },
-    { name: "--web-tls-key", type: "string", description: "TLS private key path" },
     { name: "--web-password", type: "string", description: "Login password (or set CLAUDIO_WEB_PASSWORD env var)" },
   ],
 
@@ -1153,19 +1173,6 @@ const plugin: ClaudioPlugin = {
 
     ctx = pluginCtx;
     const explicitPort = pluginCtx.flags["--web-port"] as number | undefined;
-    // TLS: explicit flags > auto-detect ellyseum.dev cert
-    let certPath = pluginCtx.flags["--web-tls-cert"] as string | undefined;
-    let keyPath = pluginCtx.flags["--web-tls-key"] as string | undefined;
-    if (!certPath && !keyPath) {
-      const autoCert = path.join(homedir(), ".local/share/certbot/live/ellyseum.dev/fullchain.pem");
-      const autoKey = path.join(homedir(), ".local/share/certbot/live/ellyseum.dev/privkey.pem");
-      try {
-        readFileSync(autoCert); // existence check
-        readFileSync(autoKey);
-        certPath = autoCert;
-        keyPath = autoKey;
-      } catch { /* no cert available, plain HTTP */ }
-    }
     token = (pluginCtx.flags["--web-token"] as string) || randomBytes(24).toString("base64url");
 
     // Resolve password (flag > env > stored hash > interactive prompt)
@@ -1196,14 +1203,8 @@ const plugin: ClaudioPlugin = {
       }, 100);
     }
 
-    // Create server
-    if (certPath && keyPath) {
-      const cert = readFileSync(certPath as string);
-      const key = readFileSync(keyPath as string);
-      server = createHttpsServer({ cert, key }, handleRequest);
-    } else {
-      server = createHttpServer(handleRequest);
-    }
+    // Create plain HTTP server (loopback-only — use ngrok for remote access)
+    server = createHttpServer(handleRequest);
 
     // WebSocket servers (noServer mode — we handle upgrade ourselves)
     wssTerminal = new WebSocketServer({ noServer: true });
@@ -1232,28 +1233,27 @@ const plugin: ClaudioPlugin = {
       }
     });
 
-    // Auto-port probe: try explicit port, or 3100-3199
+    // Auto-port probe: try explicit port, or 3100-3199 (loopback only)
     const port = await autoBindServer(server, explicitPort);
+    serverUrl = `http://localhost:${port}`;
 
-    const protocol = (certPath && keyPath) ? "https" : "http";
-    serverUrl = `${protocol}://localhost:${port}`;
     const { console: cc } = await import("../console.js");
+    const { showToast } = await import("../tmux.js");
     cc.info(`Web UI: ${serverUrl}`);
-    // Also print to stderr so it's visible even if tmux overlay isn't active
-    process.stderr.write(`\n  Claudio Web UI: ${serverUrl}\n`);
+    showToast({ message: `\x1b[36mWeb UI: ${serverUrl}\x1b[0m`, durationMs: 5000 });
 
-    // Expose URL + token + port + cert paths on bus for reload endpoint and other plugins
+    // Expose URL + token + port on bus for reload endpoint and other plugins
     pluginCtx.bus.set("web.url", serverUrl);
     pluginCtx.bus.set("web.token", token);
     pluginCtx.bus.set("web.port", port);
-    if (certPath) pluginCtx.bus.set("web.certPath", certPath);
-    if (keyPath) pluginCtx.bus.set("web.keyPath", keyPath);
 
     // Write state file for MCP discovery
-    writeStateFile(protocol, port, pluginCtx.profile, pluginCtx.cwd);
+    writeStateFile(port, pluginCtx.profile, pluginCtx.cwd);
 
-    // Inject MCP server config into generated plugin.json
-    await injectMcpConfig(pluginCtx.profile, serverUrl, token);
+    // NOTE: Do NOT inject mcpServers into plugin.json — Claude Code's plugin loader
+    // hangs when it encounters URL-based MCP transport ("url" field). Only stdio-based
+    // MCP ("command" + "args") works in plugin.json. The MCP server is still available
+    // at ${serverUrl}/mcp for direct connection via settings.json or other MCP clients.
 
     // Update sessions list in state file when sessions change
     if (busManager) {
@@ -1301,12 +1301,12 @@ async function autoBindServer(srv: HttpServer, explicitPort?: number): Promise<n
   if (explicitPort) {
     await new Promise<void>((resolve, reject) => {
       srv.on("error", reject);
-      srv.listen(explicitPort, () => resolve());
+      srv.listen(explicitPort, "127.0.0.1", () => resolve());
     });
     return explicitPort;
   }
 
-  // Probe 3100-3199 for a free port
+  // Probe 3100-3199 for a free port (loopback only)
   for (let port = 3100; port < 3200; port++) {
     try {
       await new Promise<void>((resolve, reject) => {
@@ -1315,7 +1315,7 @@ async function autoBindServer(srv: HttpServer, explicitPort?: number): Promise<n
           reject(err);
         };
         srv.once("error", onError);
-        srv.listen(port, () => {
+        srv.listen(port, "127.0.0.1", () => {
           srv.removeListener("error", onError);
           resolve();
         });
@@ -1329,34 +1329,6 @@ async function autoBindServer(srv: HttpServer, explicitPort?: number): Promise<n
     }
   }
   throw new Error("No free port in range 3100-3199");
-}
-
-// ── MCP config injection ─────────────────────────────────────────────
-
-async function injectMcpConfig(profile: string, url: string, authToken: string): Promise<void> {
-  const pluginJsonPath = path.join(
-    homedir(), ".claudio", "profiles", profile, "plugin", ".claude-plugin", "plugin.json",
-  );
-
-  try {
-    const raw = readFileSync(pluginJsonPath, "utf-8");
-    const config = JSON.parse(raw);
-
-    // HTTP-based MCP: Claude connects via URL, not subprocess.
-    // Survives hot reload and --resume (HTTP reconnects, stdio pipes don't).
-    config.mcpServers = {
-      claudio: {
-        url: `${url}/mcp`,
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-        },
-      },
-    };
-
-    writeFileSync(pluginJsonPath, JSON.stringify(config, null, 2) + "\n");
-  } catch {
-    // plugin.json not yet generated — will be available next spawn
-  }
 }
 
 // ── Reload handler ───────────────────────────────────────────────────
@@ -1478,12 +1450,12 @@ async function handleReload(
 
 // ── State file (MCP discovery) ────────────────────────────────────────
 
-function writeStateFile(protocol: string, port: number, profile: string, cwd: string): void {
+function writeStateFile(port: number, profile: string, cwd: string): void {
   const dir = path.join(homedir(), ".claudio");
   try { mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
   stateFilePath = path.join(dir, "web-state.json");
   const state = {
-    url: `${protocol}://localhost:${port}`,
+    url: `http://localhost:${port}`,
     token,
     pid: process.pid,
     profile,

@@ -1,17 +1,5 @@
-import { createServer, Server, Socket } from "node:net";
-import { unlink } from "node:fs/promises";
-import { existsSync, appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-
-const LOG_FILE = path.join(os.homedir(), ".claudio", "debug.log");
-
-function debugLog(msg: string) {
-  try {
-    mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-    appendFileSync(LOG_FILE, `${new Date().toISOString()} [bridge] ${msg}\n`);
-  } catch {}
-}
 
 export interface HookRequest {
   /** Hook event type (e.g. "PreToolUse", "PostToolUse", "Notification") */
@@ -32,20 +20,12 @@ export interface HookResponse {
 export type BridgeHandler = (req: HookRequest) => Promise<HookResponse> | HookResponse;
 
 /**
- * Unix socket server that receives hook calls from the claudio-hook bridge script.
- * Claude's hooks fire `claudio-hook <event>`, which connects here for decisions.
+ * Pure handler dispatch — no server. Web server mounts this at POST /api/hooks/:event.
+ * Replaces the old Unix socket HookBridge.
  */
-export class HookBridge {
-  private server: Server | null = null;
-  private handlers: Map<string, BridgeHandler> = new Map();
+export class HookRouter {
+  private handlers = new Map<string, BridgeHandler>();
   private defaultHandler: BridgeHandler = () => ({ exitCode: 0 });
-  private debug = false;
-  readonly socketPath: string;
-
-  constructor(pid?: number) {
-    const id = pid ?? process.pid;
-    this.socketPath = path.join(os.tmpdir(), `claudio-${id}.sock`);
-  }
 
   /** Register a handler for a specific hook event */
   on(event: string, handler: BridgeHandler): void {
@@ -57,136 +37,80 @@ export class HookBridge {
     this.defaultHandler = handler;
   }
 
-  /** Enable debug logging to ~/.claudio/debug.log */
-  setDebug(enabled: boolean): void {
-    this.debug = enabled;
-  }
-
-  /** Start listening for hook connections */
-  async start(): Promise<void> {
-    // Clean up stale socket
-    if (existsSync(this.socketPath)) {
-      await unlink(this.socketPath);
+  /** Dispatch a hook request to the appropriate handler */
+  async handleHook(event: string, body: HookRequest): Promise<HookResponse> {
+    const handler = this.handlers.get(event) ?? this.defaultHandler;
+    try {
+      return await handler(body);
+    } catch {
+      // On error, allow by default (don't break Claude's flow)
+      return { exitCode: 0 };
     }
-
-    return new Promise((resolve, reject) => {
-      this.server = createServer({ allowHalfOpen: true }, (conn: Socket) => {
-        this.handleConnection(conn);
-      });
-
-      this.server.on("error", reject);
-      this.server.listen(this.socketPath, () => resolve());
-    });
-  }
-
-  /** Stop the socket server */
-  async stop(): Promise<void> {
-    return new Promise((resolve) => {
-      if (this.server) {
-        this.server.close(() => {
-          if (existsSync(this.socketPath)) {
-            unlink(this.socketPath).then(resolve).catch(resolve);
-          } else {
-            resolve();
-          }
-        });
-      } else {
-        resolve();
-      }
-    });
-  }
-
-  private handleConnection(conn: Socket): void {
-    let data = "";
-
-    // Safety timeout — if client doesn't finish within 10s, allow and close
-    const timeout = setTimeout(() => {
-      conn.end(JSON.stringify({ exitCode: 0 }));
-      conn.destroy();
-    }, 10_000);
-
-    conn.on("data", (chunk) => {
-      data += chunk.toString();
-      // Bound incoming data (1MB max)
-      if (data.length > 1_048_576) {
-        clearTimeout(timeout);
-        conn.end(JSON.stringify({ exitCode: 0 }));
-        conn.destroy();
-      }
-    });
-
-    conn.on("end", async () => {
-      clearTimeout(timeout);
-      try {
-        const req: HookRequest = JSON.parse(data);
-        if (this.debug) {
-          debugLog(`← ${req.event}${req.tool ? ` tool=${req.tool}` : ""} input=${(req.input ?? "").length}b`);
-        }
-        const handler = this.handlers.get(req.event) ?? this.defaultHandler;
-        const resp = await handler(req);
-        if (this.debug) {
-          debugLog(`→ ${req.event} exit=${resp.exitCode}${resp.output ? ` out=${resp.output.length}b` : ""}`);
-        }
-        conn.end(JSON.stringify(resp));
-      } catch {
-        // On error, allow by default (don't break Claude's flow)
-        conn.end(JSON.stringify({ exitCode: 0 }));
-      }
-    });
   }
 }
 
 /** Stable path for the bridge script — lives permanently in ~/.claudio/ */
-export const BRIDGE_SCRIPT_PATH = path.join(os.homedir(), ".claudio", "bridge.sh");
+export const BRIDGE_SCRIPT_PATH = path.join(os.homedir(), ".claudio", "bridge.js");
 
 /**
- * Generate the claudio-hook bridge script content.
- * Uses $CLAUDIO_SOCKET env var for the socket path — each claudio instance
- * sets this before spawning Claude, so multiple instances work in parallel.
+ * Generate the Node.js bridge script content.
+ * Uses native fetch() — zero external deps (no socat, no curl, no jq).
+ * Each claudio instance sets CLAUDIO_HOOK_URL + CLAUDIO_HOOK_TOKEN before
+ * spawning Claude, so multiple instances work in parallel.
  */
 export function generateBridgeScript(): string {
-  return `#!/usr/bin/env bash
-# claudio bridge — called by Claude's hook system, talks to claudio via unix socket
-# Socket path comes from $CLAUDIO_SOCKET (set per-instance by claudio)
-# Usage: bridge.sh <event> [tool]
+  return `#!/usr/bin/env node
+// claudio bridge — called by Claude's hook system, talks to claudio via HTTP
+// URL comes from $CLAUDIO_HOOK_URL (set per-instance by claudio)
+// Usage: node bridge.js <event> [tool]
 
-EVENT="\${1:-unknown}"
-TOOL="\${2:-}"
-INPUT="\${CLAUDE_HOOK_INPUT:-}"
-SOCKET="\${CLAUDIO_SOCKET:-}"
+const [,, event = "unknown", tool = ""] = process.argv;
+const url = process.env.CLAUDIO_HOOK_URL;
+const token = process.env.CLAUDIO_HOOK_TOKEN || "";
+const input = process.env.CLAUDE_HOOK_INPUT || "";
 
-# No socket means claudio isn't driving — allow silently
-if [ -z "$SOCKET" ] || [ ! -S "$SOCKET" ]; then
-  exit 0
-fi
+// No URL means claudio isn't driving — allow silently
+if (!url) process.exit(0);
 
-# Build JSON request
-REQUEST="$(cat <<HOOKEOF
-{"event":"$EVENT","tool":"$TOOL","input":$(echo "$INPUT" | jq -Rs .)}
-HOOKEOF
-)"
-
-# Send to claudio socket, get response (5s timeout prevents hanging Claude's pipeline)
-RESPONSE="$(echo "$REQUEST" | socat -t5 - UNIX-CONNECT:"$SOCKET" 2>/dev/null)" || {
-  # Socket not available or timeout — allow by default
-  exit 0
-}
-
-# Parse response
-EXIT_CODE="$(echo "$RESPONSE" | jq -r '.exitCode // 0')"
-OUTPUT="$(echo "$RESPONSE" | jq -r '.output // empty')"
-
-# Send output back to Claude as context
-if [ -n "$OUTPUT" ]; then
-  echo "$OUTPUT"
-fi
-
-exit "$EXIT_CODE"
+(async () => {
+  try {
+    const res = await fetch(
+      url + "/api/hooks/" + encodeURIComponent(event),
+      {
+        method: "POST",
+        headers: {
+          "Authorization": "Bearer " + token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ event, tool, input }),
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    const data = await res.json();
+    const exitCode = typeof data.exitCode === "number" ? data.exitCode : 0;
+    const output = typeof data.output === "string" ? data.output : "";
+    if (output) {
+      if (event === "SessionStart") {
+        process.stdout.write(JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "SessionStart",
+            additionalContext: output,
+          },
+        }));
+      } else {
+        process.stdout.write(output);
+      }
+    }
+    process.exitCode = exitCode;
+  } catch {
+    // Hook failure = allow silently
+  }
+})();
 `;
 }
 
 /**
- * Ensure the stable bridge script exists at ~/.claudio/bridge.sh.
+ * Ensure the stable bridge script exists at ~/.claudio/bridge.js.
  * Overwrites if present (idempotent — content is deterministic).
  */
 export async function ensureBridgeScript(): Promise<string> {

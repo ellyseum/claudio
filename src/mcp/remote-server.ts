@@ -58,14 +58,15 @@ function discover(): ClaudioConnection {
   try {
     const raw = readFileSync(stateFile, "utf-8");
     const state = JSON.parse(raw);
-    if (typeof state.url === "string" && typeof state.token === "string") {
+    const discoveredUrl = state.url;
+    if (typeof discoveredUrl === "string" && typeof state.token === "string") {
       if (typeof state.pid === "number" && !isPidAlive(state.pid)) {
         throw new Error(
           `Claudio web server (PID ${state.pid}) is no longer running. ` +
           `Restart Claudio to get a new server.`
         );
       }
-      return { url: state.url, token: state.token };
+      return { url: discoveredUrl, token: state.token };
     }
   } catch (err: unknown) {
     if (err instanceof Error && err.message.includes("no longer running")) throw err;

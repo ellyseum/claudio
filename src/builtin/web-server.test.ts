@@ -45,8 +45,7 @@ describe("web-server plugin", () => {
     expect(names).toContain("--no-web");
     expect(names).toContain("--web-port");
     expect(names).toContain("--web-token");
-    expect(names).toContain("--web-tls-cert");
-    expect(names).toContain("--web-tls-key");
+    expect(names).toContain("--web-password");
   });
 
   it("--web-port has no default (auto-probed)", () => {

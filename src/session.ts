@@ -55,8 +55,7 @@ export interface SessionManagerOptions {
   defaultProfile: string;
   /** --plugin-dir args shared across all sessions */
   sharedPluginArgs: string[];
-  bridgeSocketPath: string;
-  /** Extra env vars shared across all sessions (CLAUDIO_SOCKET, CLAUDEIO_IDENTITY) */
+  /** Extra env vars shared across all sessions (CLAUDEIO_IDENTITY, etc.) */
   sharedEnv?: Record<string, string>;
 }
 
@@ -80,7 +79,6 @@ export class SessionManager extends EventEmitter {
   private readonly cwd: string;
   private readonly defaultProfile: string;
   private readonly sharedPluginArgs: string[];
-  private readonly bridgeSocketPath: string;
   private readonly sharedEnv: Record<string, string>;
 
   constructor(options: SessionManagerOptions) {
@@ -89,7 +87,6 @@ export class SessionManager extends EventEmitter {
     this.cwd = options.cwd;
     this.defaultProfile = options.defaultProfile;
     this.sharedPluginArgs = options.sharedPluginArgs;
-    this.bridgeSocketPath = options.bridgeSocketPath;
     this.sharedEnv = options.sharedEnv ?? {};
   }
 
@@ -113,10 +110,15 @@ export class SessionManager extends EventEmitter {
     const profileName = opts?.profile ?? this.defaultProfile;
     const resolved = await resolveProfile(profileName, opts?.cleanOverride);
 
+    // Read hook URL/token lazily from bus (set by web-server plugin after bind)
+    const hookUrl = this.bus.get("web.url") as string | undefined;
+    const hookToken = this.bus.get("web.token") as string | undefined;
+
     const env: Record<string, string> = {
       ...resolved.env,
       ...this.sharedEnv,
-      CLAUDIO_SOCKET: this.bridgeSocketPath,
+      ...(hookUrl ? { CLAUDIO_HOOK_URL: hookUrl } : {}),
+      ...(hookToken ? { CLAUDIO_HOOK_TOKEN: hookToken } : {}),
     };
 
     const args = [
@@ -124,6 +126,20 @@ export class SessionManager extends EventEmitter {
       ...this.sharedPluginArgs,
       ...(opts?.claudeArgs ?? []),
     ];
+
+    // Inject --mcp-config for Claudio MCP server (resolved values, no env var expansion)
+    if (hookUrl && hookToken) {
+      const mcpConfig = JSON.stringify({
+        mcpServers: {
+          claudio: {
+            type: "http",
+            url: `${hookUrl}/mcp`,
+            headers: { Authorization: `Bearer ${hookToken}` },
+          },
+        },
+      });
+      args.push("--mcp-config", mcpConfig);
+    }
 
     const sessionCwd = opts?.cwd ?? resolved.cwd ?? this.cwd;
 

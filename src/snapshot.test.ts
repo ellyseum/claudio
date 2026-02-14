@@ -38,8 +38,6 @@ describe("Snapshot", () => {
       bus.set("web.url", "https://localhost:3100");
       bus.set("web.token", "test-token-123");
       bus.set("web.port", 3100);
-      bus.set("web.certPath", "/certs/cert.pem");
-      bus.set("web.keyPath", "/certs/key.pem");
       bus.set("session.resumeId", "resume-abc");
 
       const mockManager = {
@@ -77,8 +75,6 @@ describe("Snapshot", () => {
       expect(snapshot!.version).toBe(1);
       expect(snapshot!.web.port).toBe(3100);
       expect(snapshot!.web.token).toBe("test-token-123");
-      expect(snapshot!.web.certPath).toBe("/certs/cert.pem");
-      expect(snapshot!.web.keyPath).toBe("/certs/key.pem");
       expect(snapshot!.sessions).toHaveLength(2);
       expect(snapshot!.sessions[0].id).toBe("main");
       expect(snapshot!.sessions[0].resumeId).toBe("resume-abc");

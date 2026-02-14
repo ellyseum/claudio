@@ -1,79 +1,18 @@
 /**
- * HookBridge unit tests.
+ * HookRouter + bridge script unit tests.
  *
- * Tests the Unix socket IPC server: connection handling, message parsing,
- * handler dispatch, error cases, timeouts, data bounds.
+ * Tests the pure handler dispatch (HookRouter) and the generated
+ * Node.js bridge script content.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { HookBridge, generateBridgeScript, BRIDGE_SCRIPT_PATH } from "./bridge.js";
-import { connect } from "node:net";
-import { existsSync } from "node:fs";
+import { describe, it, expect } from "vitest";
+import { HookRouter, generateBridgeScript, BRIDGE_SCRIPT_PATH } from "./bridge.js";
 
-let bridge: HookBridge;
-
-beforeEach(async () => {
-  bridge = new HookBridge(99999);
-  await bridge.start();
-});
-
-afterEach(async () => {
-  await bridge.stop();
-});
-
-/** Send a request to the bridge socket and get the response */
-function sendRequest(socketPath: string, data: object): Promise<object> {
-  return new Promise((resolve, reject) => {
-    const conn = connect(socketPath);
-    let response = "";
-
-    conn.on("connect", () => {
-      conn.end(JSON.stringify(data));
-    });
-
-    conn.on("data", (chunk) => {
-      response += chunk.toString();
-    });
-
-    conn.on("end", () => {
-      try {
-        resolve(JSON.parse(response));
-      } catch (err) {
-        reject(err);
-      }
-    });
-
-    conn.on("error", reject);
-  });
-}
-
-describe("HookBridge", () => {
-  describe("constructor", () => {
-    it("generates socket path with PID", () => {
-      expect(bridge.socketPath).toContain("claudio-99999.sock");
-    });
-  });
-
-  describe("start/stop", () => {
-    it("creates a socket file", () => {
-      expect(existsSync(bridge.socketPath)).toBe(true);
-    });
-
-    it("removes socket on stop", async () => {
-      await bridge.stop();
-      expect(existsSync(bridge.socketPath)).toBe(false);
-    });
-
-    it("can restart after stop", async () => {
-      await bridge.stop();
-      await bridge.start();
-      expect(existsSync(bridge.socketPath)).toBe(true);
-    });
-  });
-
-  describe("handler dispatch", () => {
+describe("HookRouter", () => {
+  describe("handleHook", () => {
     it("returns exitCode 0 with default handler", async () => {
-      const resp = await sendRequest(bridge.socketPath, {
+      const router = new HookRouter();
+      const resp = await router.handleHook("UnknownEvent", {
         event: "UnknownEvent",
         tool: "",
         input: "",
@@ -82,40 +21,43 @@ describe("HookBridge", () => {
     });
 
     it("dispatches to registered handler", async () => {
-      bridge.on("SessionStart", async () => ({
+      const router = new HookRouter();
+      router.on("SessionStart", async () => ({
         exitCode: 0,
-        output: "hello from bridge",
+        output: "hello from router",
       }));
 
-      const resp = await sendRequest(bridge.socketPath, {
+      const resp = await router.handleHook("SessionStart", {
         event: "SessionStart",
         tool: "",
         input: "",
-      }) as { exitCode: number; output: string };
+      });
 
       expect(resp.exitCode).toBe(0);
-      expect(resp.output).toBe("hello from bridge");
+      expect(resp.output).toBe("hello from router");
     });
 
     it("dispatches to custom default handler", async () => {
-      bridge.setDefault(async () => ({ exitCode: 2, output: "blocked" }));
+      const router = new HookRouter();
+      router.setDefault(async () => ({ exitCode: 2, output: "blocked" }));
 
-      const resp = await sendRequest(bridge.socketPath, {
+      const resp = await router.handleHook("SomeEvent", {
         event: "SomeEvent",
-      }) as { exitCode: number; output: string };
+      });
 
       expect(resp.exitCode).toBe(2);
       expect(resp.output).toBe("blocked");
     });
 
     it("passes request fields to handler", async () => {
+      const router = new HookRouter();
       let receivedReq: any = null;
-      bridge.on("PreToolUse", async (req) => {
+      router.on("PreToolUse", async (req) => {
         receivedReq = req;
         return { exitCode: 0 };
       });
 
-      await sendRequest(bridge.socketPath, {
+      await router.handleHook("PreToolUse", {
         event: "PreToolUse",
         tool: "Bash",
         input: '{"command":"ls"}',
@@ -127,71 +69,79 @@ describe("HookBridge", () => {
     });
 
     it("returns exitCode 0 on handler error", async () => {
-      bridge.on("BadHandler", async () => {
+      const router = new HookRouter();
+      router.on("BadHandler", async () => {
         throw new Error("handler crashed");
       });
 
-      // Send invalid JSON to force parse error path
-      const resp = await sendRequest(bridge.socketPath, {
+      const resp = await router.handleHook("BadHandler", {
         event: "BadHandler",
-      }) as { exitCode: number };
+      });
 
       expect(resp.exitCode).toBe(0);
     });
 
-    it("returns exitCode 0 on malformed JSON input", async () => {
-      const resp = await new Promise<object>((resolve, reject) => {
-        const conn = connect(bridge.socketPath);
-        let response = "";
-        conn.on("connect", () => conn.end("not json{{{"));
-        conn.on("data", (chunk) => { response += chunk.toString(); });
-        conn.on("end", () => {
-          try { resolve(JSON.parse(response)); } catch (e) { reject(e); }
-        });
-        conn.on("error", reject);
-      });
+    it("overrides handler for same event", async () => {
+      const router = new HookRouter();
+      router.on("Test", async () => ({ exitCode: 0, output: "first" }));
+      router.on("Test", async () => ({ exitCode: 0, output: "second" }));
 
-      expect((resp as any).exitCode).toBe(0);
+      const resp = await router.handleHook("Test", { event: "Test" });
+      expect(resp.output).toBe("second");
     });
   });
 });
 
 describe("generateBridgeScript", () => {
-  it("generates a bash script", () => {
+  it("generates a Node.js script", () => {
     const script = generateBridgeScript();
-    expect(script).toContain("#!/usr/bin/env bash");
+    expect(script).toContain("#!/usr/bin/env node");
   });
 
-  it("uses CLAUDIO_SOCKET env var", () => {
+  it("uses CLAUDIO_HOOK_URL env var", () => {
     const script = generateBridgeScript();
-    expect(script).toContain("CLAUDIO_SOCKET");
+    expect(script).toContain("CLAUDIO_HOOK_URL");
   });
 
-  it("uses socat for socket communication", () => {
+  it("uses CLAUDIO_HOOK_TOKEN env var", () => {
     const script = generateBridgeScript();
-    expect(script).toContain("socat");
+    expect(script).toContain("CLAUDIO_HOOK_TOKEN");
   });
 
-  it("uses jq for JSON processing", () => {
+  it("uses native fetch (no socat, no curl, no jq)", () => {
     const script = generateBridgeScript();
-    expect(script).toContain("jq");
+    expect(script).toContain("fetch(");
+    expect(script).not.toContain("socat");
+    expect(script).not.toContain("curl");
+    expect(script).not.toContain("jq");
   });
 
-  it("exits 0 when no socket available", () => {
+  it("exits 0 when no URL available", () => {
     const script = generateBridgeScript();
-    expect(script).toContain('exit 0');
+    expect(script).toContain("if (!url) process.exit(0)");
   });
 
-  it("has allowHalfOpen-compatible pattern", () => {
-    // Bridge script uses socat which handles half-open properly
+  it("wraps SessionStart output in hookSpecificOutput", () => {
     const script = generateBridgeScript();
-    expect(script).toContain("socat -t5");
+    expect(script).toContain("hookSpecificOutput");
+    expect(script).toContain("hookEventName");
+    expect(script).toContain("additionalContext");
+  });
+
+  it("uses AbortSignal.timeout for 5s timeout", () => {
+    const script = generateBridgeScript();
+    expect(script).toContain("AbortSignal.timeout(5000)");
+  });
+
+  it("encodes event name in URL", () => {
+    const script = generateBridgeScript();
+    expect(script).toContain("encodeURIComponent(event)");
   });
 });
 
 describe("BRIDGE_SCRIPT_PATH", () => {
   it("lives in ~/.claudio/", () => {
     expect(BRIDGE_SCRIPT_PATH).toContain(".claudio");
-    expect(BRIDGE_SCRIPT_PATH).toContain("bridge.sh");
+    expect(BRIDGE_SCRIPT_PATH).toContain("bridge.js");
   });
 });

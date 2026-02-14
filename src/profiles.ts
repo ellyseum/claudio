@@ -252,8 +252,8 @@ const CLAUDIO_HOOK_EVENTS = [
 
 /**
  * Inject claudio bridge hooks into Claude's global settings.json.
- * Uses the stable bridge script path — socket discovery happens via $CLAUDIO_SOCKET env var.
- * When claudio isn't running, bridge.sh exits 0 silently (no socket = allow).
+ * Uses the stable bridge script path — server discovery happens via $CLAUDIO_HOOK_URL env var.
+ * When claudio isn't running, bridge.js exits 0 silently (no URL = allow).
  * Safe to leave in global settings permanently.
  */
 export async function injectBridgeHooks(_profileName: string, bridgeScriptPath: string): Promise<void> {

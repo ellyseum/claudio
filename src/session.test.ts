@@ -39,7 +39,6 @@ function createManager(bus?: EventBus) {
     cwd: "/tmp/test",
     defaultProfile: "default",
     sharedPluginArgs: [],
-    bridgeSocketPath: "/tmp/test.sock",
   });
 }
 

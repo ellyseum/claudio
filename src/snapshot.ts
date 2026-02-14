@@ -20,8 +20,6 @@ export interface ClaudioSnapshot {
   web: {
     port: number;
     token: string;
-    certPath?: string;
-    keyPath?: string;
   };
   sessions: Array<{
     id: string;
@@ -39,12 +37,15 @@ export interface ClaudioSnapshot {
   profile: string;
   identity?: string;
   debug: boolean;
+  /** Sessions that were active at snapshot time — hot-reload auto-continues these */
+  autoContinueSessions?: string[];
 }
 
 export interface SaveExtras {
   profile: string;
   identity?: string;
   debug: boolean;
+  autoContinueSessions?: string[];
 }
 
 /**
@@ -55,8 +56,6 @@ export function saveSnapshot(manager: SessionManager, bus: EventBus, extras: Sav
   const webUrl = bus.get("web.url") as string | undefined;
   const webToken = bus.get("web.token") as string | undefined;
   const webPort = bus.get("web.port") as number | undefined;
-  const certPath = bus.get("web.certPath") as string | undefined;
-  const keyPath = bus.get("web.keyPath") as string | undefined;
 
   // Infer port from URL if bus key not set
   let port = webPort ?? 0;
@@ -98,8 +97,6 @@ export function saveSnapshot(manager: SessionManager, bus: EventBus, extras: Sav
     web: {
       port,
       token: webToken ?? "",
-      certPath,
-      keyPath,
     },
     sessions,
     activeSessionId: manager.activeId,
@@ -109,6 +106,7 @@ export function saveSnapshot(manager: SessionManager, bus: EventBus, extras: Sav
     profile: extras.profile,
     identity: extras.identity,
     debug: extras.debug,
+    autoContinueSessions: extras.autoContinueSessions,
   };
 
   const dir = join(homedir(), ".claudio");

@@ -6,7 +6,7 @@ export { loadConfig } from "./config.js";
 export { assembleMemory } from "./identity.js";
 export { console, setConsoleOptions } from "./console.js";
 export { resolveProfile, listProfiles, setDefaultProfile, injectBridgeHooks, profileToClaudeArgs, type Profile, type ProfilesConfig } from "./profiles.js";
-export { HookBridge, generateBridgeScript, ensureBridgeScript, BRIDGE_SCRIPT_PATH, type HookRequest, type HookResponse, type BridgeHandler } from "./bridge.js";
+export { HookRouter, generateBridgeScript, ensureBridgeScript, BRIDGE_SCRIPT_PATH, type HookRequest, type HookResponse, type BridgeHandler } from "./bridge.js";
 export {
   loadPluginsConfig, savePluginsConfig, resolvePlugins, toPluginDirArgs,
   scanSource, readOfficialPlugins,

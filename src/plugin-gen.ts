@@ -18,12 +18,17 @@ const HOOK_EVENTS = [
 
 /**
  * Generate a temporary Claude plugin for a Claudio profile.
- * This plugin registers bridge.sh as a hook for all events,
- * giving Claudio visibility into Claude's lifecycle.
  *
- * Created at ~/.claudio/profiles/{name}/plugin/ and passed
- * to Claude via --plugin-dir. Claude treats it like any other
- * plugin — reads its hooks.json, fires hooks natively.
+ * Creates two files at ~/.claudio/profiles/{name}/plugin/:
+ * 1. .claude-plugin/plugin.json — plugin marker (name, description, version)
+ * 2. hooks/hooks.json — routes all 6 lifecycle events through bridge.js
+ *
+ * MCP server config is NOT in plugin files — it's passed via --mcp-config
+ * CLI arg in session.ts with resolved values (no env var expansion needed).
+ * This is more reliable than .mcp.json at plugin root.
+ *
+ * IMPORTANT: NEVER put mcpServers in plugin.json — Claude Code hangs on
+ * URL-based MCP transport in plugin.json.
  *
  * Returns the plugin directory path.
  */
@@ -52,20 +57,25 @@ export async function generateProfilePlugin(
     ) + "\n",
   );
 
-  // Route all events through bridge.sh → claudio socket
+  // Route all events through bridge.js → claudio HTTP
+  // Only PreToolUse/PostToolUse support matchers — other events ignore them
+  // and an empty string matcher may prevent content injection (SessionStart).
+  const MATCHER_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
   const hooks: Record<string, any[]> = {};
   for (const event of HOOK_EVENTS) {
-    hooks[event] = [
-      {
-        matcher: "",
-        hooks: [
-          {
-            type: "command",
-            command: `${bridgeScriptPath} ${event}`,
-          },
-        ],
-      },
-    ];
+    const entry: Record<string, any> = {
+      hooks: [
+        {
+          type: "command",
+          command: `node ${bridgeScriptPath} ${event}`,
+          timeout: 10,
+        },
+      ],
+    };
+    if (MATCHER_EVENTS.has(event)) {
+      entry.matcher = "";
+    }
+    hooks[event] = [entry];
   }
 
   await writeFile(
