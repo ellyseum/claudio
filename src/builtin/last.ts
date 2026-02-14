@@ -1,22 +1,21 @@
 /**
  * Last plugin — resume the most recent conversation.
  *
- * `claudio last` rewrites to `--resume` (no args) which triggers Claude's
- * native conversation picker. Once the picker renders (detected by
- * "Resume" or "cancel" in accumulated output), sends Enter to
- * auto-select the top (most recent) conversation.
+ * Uses the persistent session map from auto-rename to find the most recent
+ * Claudio conversation and resume it directly by ID (no picker).
+ *
+ * Falls back to Claude's native picker + auto-select if the session map
+ * doesn't have a resume ID yet (first resume after a fresh session).
+ *
+ * Subcommands:
+ *   claudio last          — resume the most recent conversation
+ *   claudio last <name>   — resume a conversation by its mapped name
  */
 
 import { console as claudioConsole } from "../console.js";
+import { stripAnsi } from "../ansi.js";
+import { getMostRecent, getResumeId } from "./auto-rename.js";
 import type { ClaudioPlugin } from "../plugin-api.js";
-
-// Strip ANSI escapes (CSI, OSC, simple escapes) + control chars
-const stripAnsi = (s: string) =>
-  s.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")  // OSC sequences
-   .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")          // CSI sequences
-   .replace(/\x1b[()][A-Z0-9]/g, "")                 // charset sequences
-   .replace(/\x1b[=>]/g, "")                          // keypad mode
-   .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");   // control chars (keep \n \r \t)
 
 let waiting = false;
 let write: ((data: string) => void) | null = null;
@@ -26,11 +25,39 @@ const plugin: ClaudioPlugin = {
   name: "last",
   description: "Resume",
 
+  // After auto-rename so session map is loaded
+  order: { after: ["auto-rename"] },
+
   subcommands: {
     last: {
-      description: "Resume the most recent conversation",
-      usage: `  claudio last                   Resume the most recent conversation`,
-      async handler(_args, pluginCtx) {
+      description: "Resume the most recent conversation (or a named one)",
+      usage: `  claudio last [name]              Resume a conversation (most recent or by name)`,
+      async handler(args, pluginCtx) {
+        const name = args[0];
+
+        if (name) {
+          // Specific conversation by name: claudio last claudio-dev
+          const resumeId = getResumeId(name);
+          if (resumeId) {
+            claudioConsole.info(`Resuming "${name}" (${resumeId.slice(0, 8)}...)`);
+            return ["--resume", resumeId];
+          }
+          claudioConsole.warn(`No resume ID found for "${name}" — falling back to picker`);
+          pluginCtx.bus.set("last.autoSelect", true);
+          return ["--resume"];
+        }
+
+        // No name: most recent conversation
+        const recent = getMostRecent();
+        if (recent?.entry.resumeId) {
+          claudioConsole.info(`Resuming "${recent.name}" (${recent.entry.resumeId.slice(0, 8)}...)`);
+          return ["--resume", recent.entry.resumeId];
+        }
+
+        // No resume ID yet — fall back to picker with auto-select
+        if (recent) {
+          claudioConsole.info(`No resume ID for "${recent.name}" yet — using picker`);
+        }
         pluginCtx.bus.set("last.autoSelect", true);
         return ["--resume"];
       },

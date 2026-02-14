@@ -1,0 +1,123 @@
+/* ── App layout ──────────────────────────────────── */
+#app {
+  height: 100vh;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+
+/* ── Split pane layout ──────────────────────────── */
+#pane-container {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.split-container {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+}
+.split-horizontal { flex-direction: row; }
+.split-vertical { flex-direction: column; }
+
+.split-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+  flex-shrink: 1;
+  flex-grow: 1;
+}
+
+.split-divider {
+  flex-shrink: 0;
+  background: var(--border);
+  transition: background 0.15s;
+}
+.split-divider:hover { background: var(--accent); }
+.split-divider-horizontal { width: 4px; cursor: col-resize; }
+.split-divider-vertical { height: 4px; cursor: row-resize; }
+
+/* Pane animations */
+.split-pane.animating-in {
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+.split-divider.animating-in {
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+.split-pane.animating-out {
+  opacity: 0;
+  transition: opacity 0.15s ease-in;
+}
+
+/* Prevent text selection while dragging dividers */
+body.resizing-split { cursor: col-resize !important; user-select: none !important; }
+body.resizing-split-v { cursor: row-resize !important; user-select: none !important; }
+
+.pane {
+  display: flex; flex-direction: column;
+  background: var(--bg);
+  overflow: hidden;
+  border: 2px solid transparent;
+  transition: border-color 0.15s;
+  min-height: 0;
+  flex: 1;
+}
+.pane.focused { border-color: var(--accent); }
+.pane.claudio-pane.focused { border-color: var(--cyan); }
+.pane.exited { opacity: 0.5; }
+.pane-header {
+  display: flex; align-items: center; gap: 8px;
+  padding: 2px 8px;
+  background: var(--surface);
+  font-size: 11px;
+  min-height: 22px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.claudio-pane .pane-header {
+  border-bottom-color: rgba(57,197,207,0.3);
+}
+.pane-title { font-weight: 600; }
+.claudio-pane .pane-title { color: var(--cyan); }
+.pane-profile { color: var(--text-dim); }
+.pane-status { margin-left: auto; font-size: 10px; }
+.pane-status .sdot {
+  display: inline-block;
+  width: 5px; height: 5px; border-radius: 50%;
+  margin-right: 3px; vertical-align: middle;
+}
+.pane-close {
+  background: none; border: none; color: var(--text-dim);
+  cursor: pointer; font-size: 13px; line-height: 1;
+  padding: 0 2px; opacity: 0.5;
+}
+.pane-close:hover { opacity: 1; color: var(--red); }
+.pane-terminal {
+  flex: 1;
+  overflow: hidden;
+  min-height: 0;
+  padding: 2px;
+}
+
+/* ── Maximized state ─────────────────────────────── */
+.pane-maximized {
+  position: fixed !important;
+  inset: 36px 0 0 0; /* below tab bar */
+  z-index: 50;
+  border: none !important;
+}
+
+/* ── Fullscreen pane ────────────────────────────── */
+.pane-fullscreen {
+  position: fixed !important;
+  inset: 0;
+  z-index: 60;
+  border: none !important;
+}

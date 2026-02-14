@@ -13,6 +13,10 @@ import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
 
 let ralph: RalphLoop | null = null;
 let ctx: PluginContext | null = null;
+/** Direct write function bound to the session's PTY (not routed through active session) */
+let directWrite: ((data: string) => void) | null = null;
+/** Session ID that ralph is bound to */
+let boundSessionId: string | null = null;
 
 const plugin: ClaudioPlugin = {
   name: "ralph",
@@ -77,19 +81,7 @@ const plugin: ClaudioPlugin = {
       key: "\x12", // Ctrl+R
       label: "Ctrl+R",
       description: "Toggle auto-continue",
-      handler() {
-        if (!ctx) return;
-        if (ralph) {
-          ralph.toggle();
-          claudioConsole.info(ralph.active ? "ralph ON" : "ralph OFF");
-        } else {
-          ralph = new RalphLoop({}, (data: string) => ctx!.write(data));
-          wireCallbacks(ralph);
-          pushStatus();
-          ralph.onOutput(); // start idle timer
-          claudioConsole.info("ralph ON");
-        }
-      },
+      handler() { ralphToggle(); },
     },
   ],
 
@@ -98,10 +90,17 @@ const plugin: ClaudioPlugin = {
     const flags = pluginCtx.flags;
     const profileRalph = (pluginCtx.bus.get("profile.ralph") as Record<string, unknown>) ?? {};
 
+    // Bus command protocol — controllable from terminal mode
+    pluginCtx.bus.on("ralph.command", onBusCommand);
+
     let enabled = (flags["--ralph"] as boolean) || false;
     if (!enabled && profileRalph.enabled) enabled = true;
 
     if (!enabled) return;
+
+    // Bind directly to the session's PTY so ralph runs headlessly
+    // even when this session is backgrounded (not the active view)
+    bindToSessionPty(pluginCtx);
 
     const queue = (pluginCtx.bus.get("ralph.queue") as string[] | undefined) ?? [];
     const ralphIdx = pluginCtx.args.indexOf("--ralph");
@@ -119,29 +118,33 @@ const plugin: ClaudioPlugin = {
       tabTimeout: (flags["--ralph-tab-timeout"] as number) ?? (profileRalph.tabTimeout as number),
       watchDir: (flags["--ralph-watch"] as string) ?? (profileRalph.watchDir as string),
       staleLimit: (flags["--ralph-stale"] as number) ?? (profileRalph.staleLimit as number),
-    }, (data: string) => pluginCtx.write(data));
+    }, (data: string) => writeToPty(data));
 
     wireCallbacks(ralph);
     pushStatus();
   },
 
   async destroy() {
+    if (ctx) {
+      ctx.bus.off("ralph.command", onBusCommand);
+    }
     if (ralph?.active) ralph.deactivate();
     ralph = null;
     ctx = null;
+    directWrite = null;
+    boundSessionId = null;
   },
 
   onStdin(data) {
     if (ralph?.active) {
-      ralph.deactivate();
+      // Only deactivate if user is typing into ralph's session
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const manager = ctx?.bus.get("sessions.manager") as any;
+      if (!manager || manager.activeId === boundSessionId) {
+        ralph.deactivate();
+      }
     }
     return data;
-  },
-
-  onStdout(data) {
-    if (!ralph) return;
-    ralph.onOutput(data);
-    pushStatus();
   },
 
   bridgeHandlers: {
@@ -153,6 +156,79 @@ const plugin: ClaudioPlugin = {
     },
   },
 };
+
+// ── Bus command protocol (controllable from terminal mode) ───────────
+
+function onBusCommand(data: unknown): void {
+  const cmd = data as string;
+  switch (cmd) {
+    case "on": ralphOn(); break;
+    case "off": ralphOff(); break;
+    case "toggle": ralphToggle(); break;
+  }
+}
+
+/**
+ * Bind ralph's I/O directly to the current session's PTY.
+ * This lets ralph run headlessly even when the session is backgrounded.
+ */
+function bindToSessionPty(pluginCtx: PluginContext): void {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const manager = pluginCtx.bus.get("sessions.manager") as any;
+  if (manager?.active) {
+    const session = manager.active;
+    boundSessionId = session.id;
+    directWrite = (data: string) => session.pty.write(data);
+    // Listen directly on PTY — fires even when session is backgrounded
+    session.pty.on("data", (data: string) => {
+      if (!ralph) return;
+      ralph.onOutput(data);
+      pushStatus();
+    });
+  } else {
+    // Fallback for single-session / no manager (shouldn't happen)
+    directWrite = (data: string) => pluginCtx.write(data);
+  }
+}
+
+/** Write to ralph's bound PTY (direct, not routed through active session) */
+function writeToPty(data: string): void {
+  if (directWrite) directWrite(data);
+  else ctx?.write(data);
+}
+
+function ralphOn(): void {
+  if (!ctx) return;
+  if (ralph?.active) return; // already on
+  if (!ralph) {
+    bindToSessionPty(ctx);
+    ralph = new RalphLoop({}, (data: string) => writeToPty(data));
+    wireCallbacks(ralph);
+    ralph.onOutput();
+  } else {
+    ralph.activate();
+  }
+  pushStatus();
+  claudioConsole.info("ralph ON");
+}
+
+function ralphOff(): void {
+  if (!ralph?.active) return;
+  ralph.deactivate();
+  pushStatus();
+  claudioConsole.info("ralph OFF");
+}
+
+function ralphToggle(): void {
+  if (!ctx) return;
+  if (ralph) {
+    ralph.toggle();
+    pushStatus();
+    claudioConsole.info(ralph.active ? "ralph ON" : "ralph OFF");
+  } else {
+    ralphOn();
+  }
+}
 
 function wireCallbacks(r: RalphLoop): void {
   r.onStatus(() => pushStatus());

@@ -6,10 +6,20 @@
   "bin": {
     "claudio": "./dist/cli.js"
   },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "node-pty",
+      "esbuild"
+    ]
+  },
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js",
+    "build": "tsc && cd src/web-ui && npx vite build && cd ../.. && chmod +x dist/cli.js",
+    "build:web": "cd src/web-ui && npx vite build",
     "dev": "tsc --watch",
-    "start": "node dist/cli.js"
+    "dev:web": "cd src/web-ui && npx vite",
+    "start": "node dist/cli.js",
+    "test": "vitest run",
+    "test:web": "cd src/web-ui && npx vitest run"
   },
   "keywords": [
     "claude",
@@ -25,10 +35,19 @@
   },
   "license": "MIT",
   "dependencies": {
-    "node-pty": "^1.0.0"
+    "@honeybee-ai/carapace": "^1.0.2",
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "node-pty": "^1.0.0",
+    "ws": "^8.19.0"
+  },
+  "optionalDependencies": {
+    "discord.js": "^14.18.0",
+    "fuse-native": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "typescript": "^5.7.0"
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.7.0",
+    "vitest": "^4.0.18"
   }
 }

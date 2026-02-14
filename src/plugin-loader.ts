@@ -6,12 +6,32 @@ import type { ClaudioPlugin, FlagDef } from "./plugin-api.js";
 
 /** Import all builtin plugins */
 export async function discoverBuiltins(): Promise<ClaudioPlugin[]> {
-  const [ralph, last, tmux] = await Promise.all([
+  const [terminal, sessionParser, ralph, last, tmux, webServer, tuiCapture, recipeRunner, audit, hotReload, discord, carapaceGuard, notifications, nectar, workspace, ebpfCapture, autoRename] = await Promise.all([
+    import("./builtin/terminal.js"),
+    import("./builtin/session-parser.js"),
     import("./builtin/ralph.js"),
     import("./builtin/last.js"),
     import("./builtin/tmux-status.js"),
+    import("./builtin/web-server.js"),
+    import("./builtin/tui-capture.js"),
+    import("./builtin/recipe-runner.js"),
+    import("./builtin/audit.js"),
+    import("./builtin/hot-reload.js"),
+    import("./builtin/discord.js"),
+    import("./builtin/carapace-guard.js"),
+    import("./builtin/notifications.js"),
+    import("./builtin/nectar.js"),
+    import("./builtin/workspace.js"),
+    import("./builtin/ebpf-capture.js"),
+    import("./builtin/auto-rename.js"),
   ]);
-  return [ralph.default, last.default, tmux.default];
+  return [
+    terminal.default, sessionParser.default, ralph.default, last.default,
+    tmux.default, webServer.default, tuiCapture.default, recipeRunner.default,
+    audit.default, hotReload.default, discord.default, carapaceGuard.default,
+    notifications.default, nectar.default, workspace.default, ebpfCapture.default,
+    autoRename.default,
+  ];
 }
 
 /**

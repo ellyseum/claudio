@@ -1,5 +1,6 @@
-// Core PTY + hooks + bridge + console
+// Core PTY + hooks + bridge + console + sessions
 export { ClaudeIO, type ClaudeIOOptions } from "./pty.js";
+export { SessionManager, type Session, type SessionInfo, type CreateSessionOptions, type SessionManagerOptions } from "./session.js";
 export { HookEngine, type Hook, type HookConfig } from "./hooks.js";
 export { loadConfig } from "./config.js";
 export { assembleMemory } from "./identity.js";

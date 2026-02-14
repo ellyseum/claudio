@@ -1,0 +1,7 @@
+# hello.clio — simplest possible clio script
+name: "Hello World"
+steps:
+  - mode: bypass
+  - model: haiku
+  - prompt: "Say hello!"
+  - wait: idle

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0d1117">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Claudio">
+<link rel="manifest" href="/manifest.json">
+<title>Claudio</title>
+</head>
+<body>
+
+<div id="auth-overlay">
+  <div id="auth-form">
+    <h2>Claudio</h2>
+    <p>Enter password</p>
+    <div>
+      <input type="password" id="password-input" placeholder="Password" autofocus>
+      <button data-action="submit-password">Connect</button>
+    </div>
+    <div id="auth-error"></div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <div id="tab-bar">
+    <div id="tabs"></div>
+    <div class="toolbar-btns">
+      <button class="toolbar-btn" data-action="split-h" title="Split horizontally">&#x25EB; H-Split</button>
+      <button class="toolbar-btn" data-action="split-v" title="Split vertically">&#x2B12; V-Split</button>
+      <button class="toolbar-btn" id="maximize-btn" data-action="maximize" title="Maximize focused pane">&#x2B1C; Max</button>
+      <button class="toolbar-btn claudio-btn" data-action="claudio" title="Open Claudio REPL">&#x2699; Claudio</button>
+      <button class="toolbar-btn mute-btn" id="mute-btn" data-action="mute" title="Toggle sound/notifications">&#x1F50A;</button>
+    </div>
+    <div class="new-session-btns">
+      <button data-action="new-session" title="New session">+</button>
+      <button id="resume-tab-btn" data-action="resume" title="Resume session">&#x21bb;</button>
+    </div>
+  </div>
+
+  <div id="pane-container"></div>
+
+  <div id="console-panel">
+    <div id="console-header" data-action="toggle-console">
+      <span id="console-toggle">&#9660;</span>
+      <span>Console</span>
+      <span id="console-count">0</span>
+    </div>
+    <div id="console-body"></div>
+  </div>
+</div>
+
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

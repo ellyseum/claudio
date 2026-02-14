@@ -37,6 +37,10 @@ export interface Profile {
   resume?: string;
   /** Additional raw args to pass to claude */
   args?: string[];
+  /** Claudio plugin flags to set as defaults (e.g. ["--discord", "--audit"]) */
+  pluginFlags?: string[];
+  /** Working directory for sessions using this profile */
+  cwd?: string;
 
   // Ralph loop defaults (CLI flags override these)
   ralph?: {
@@ -109,7 +113,7 @@ function parseEnvFile(content: string): Record<string, string> {
 }
 
 /** Load profiles config, creating default if it doesn't exist. */
-async function loadProfilesConfig(): Promise<ProfilesConfig> {
+export async function loadProfilesConfig(): Promise<ProfilesConfig> {
   if (existsSync(CONFIG_FILE)) {
     const raw = await readFile(CONFIG_FILE, "utf-8");
     return JSON.parse(raw) as ProfilesConfig;
@@ -129,6 +133,8 @@ export interface ResolvedProfile {
   clean: boolean;
   /** Claude CLI args derived from profile settings */
   claudeArgs: string[];
+  /** Working directory from profile (overridden by per-session cwd) */
+  cwd?: string;
   /** Ralph loop defaults from profile (CLI flags override) */
   ralph: Profile["ralph"];
 }
@@ -180,7 +186,8 @@ export async function resolveProfile(name?: string, cleanOverride?: boolean): Pr
   const configDir = await assembleConfigDir(resolvedName, stripLogin);
   env.CLAUDE_CONFIG_DIR = configDir;
 
-  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile), ralph: profile.ralph };
+  const cwd = profile.cwd ? expandHome(profile.cwd) : undefined;
+  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile), cwd, ralph: profile.ralph };
 }
 
 /**

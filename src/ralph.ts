@@ -1,4 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
+import { stripAnsiAll } from "./ansi.js";
 
 export interface RalphConfig {
   /** Original task description — re-injected after compaction */
@@ -100,13 +101,7 @@ export class RalphLoop {
     // If we're waiting for Tab to produce a suggestion, check if this
     // output has real printable content (not just ANSI cursor echo).
     if (this.waitingForTab && data) {
-      const printable = data
-        .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")  // OSC
-        .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")          // CSI
-        .replace(/\x1b[()][A-Z0-9]/g, "")                 // charset
-        .replace(/\x1b[=>]/g, "")                          // keypad
-        .replace(/[\x00-\x1f\x7f]/g, "")                  // control chars
-        .trim();
+      const printable = stripAnsiAll(data);
 
       if (printable.length > 0) {
         // Real suggestion text arrived — accept it

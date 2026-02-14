@@ -1,0 +1,2016 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0d1117">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Claudio">
+<link rel="manifest" href="/manifest.json">
+<title>Claudio</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" integrity="sha384-tStR1zLfWgsiXCF3IgfB3lBa8KmBe/lG287CL9WCeKgQYcp1bjb4/+mwN6oti4Co" crossorigin="anonymous">
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --border: #30363d;
+    --text: #c9d1d9;
+    --text-dim: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --yellow: #d29922;
+    --cyan: #39c5cf;
+    --console-h: 180px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 13px;
+    height: 100vh;
+    overflow: hidden;
+  }
+  .hidden { display: none !important; }
+
+  /* ── Auth overlay ────────────────────────────────── */
+  #auth-overlay {
+    position: fixed; inset: 0;
+    background: var(--bg);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 100;
+  }
+  #auth-form { text-align: center; }
+  #auth-form h2 { margin-bottom: 16px; color: var(--accent); }
+  #auth-form p { color: var(--text-dim); margin-bottom: 12px; }
+  #auth-form input {
+    padding: 8px 12px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 4px;
+    color: var(--text); font-size: 14px; width: 300px; outline: none;
+  }
+  #auth-form input:focus { border-color: var(--accent); }
+  #auth-form button {
+    margin-left: 8px; padding: 8px 16px;
+    background: var(--accent); border: none; border-radius: 4px;
+    color: #fff; cursor: pointer; font-size: 14px;
+  }
+  #auth-error { color: var(--red); margin-top: 8px; font-size: 12px; }
+
+  /* ── App layout ──────────────────────────────────── */
+  #app {
+    height: 100vh;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* ── Tab bar ─────────────────────────────────────── */
+  #tab-bar {
+    display: flex; align-items: center;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    min-height: 36px;
+    padding: 0 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-shrink: 0;
+  }
+  #tab-bar::-webkit-scrollbar { display: none; }
+  #tabs { display: flex; gap: 0; flex: 1; }
+
+  .tab {
+    display: flex; align-items: center; gap: 6px;
+    padding: 7px 14px;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-dim);
+    transition: all 0.15s;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .tab:hover { color: var(--text); background: rgba(255,255,255,0.03); }
+  .tab.focused { color: var(--text); border-bottom-color: var(--accent); }
+  .tab.exited { opacity: 0.4; }
+  .tab .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--green); flex-shrink: 0;
+  }
+  .tab.exited .dot { background: var(--red); }
+  .tab.claudio-tab { color: var(--cyan); }
+  .tab.claudio-tab.focused { border-bottom-color: var(--cyan); }
+  .tab.claudio-tab .dot { background: var(--cyan); }
+  .tab .close-btn {
+    opacity: 0; font-size: 14px; line-height: 1;
+    background: none; border: none; color: var(--text-dim);
+    cursor: pointer; padding: 0 2px; margin-left: 2px;
+  }
+  .tab:hover .close-btn { opacity: 0.5; }
+  .tab .close-btn:hover { opacity: 1 !important; color: var(--red); }
+
+  .toolbar-btns {
+    display: flex; gap: 2px; margin-left: 4px; flex-shrink: 0;
+  }
+  .toolbar-btn {
+    padding: 4px 8px;
+    background: none; border: 1px solid var(--border); border-radius: 3px;
+    color: var(--text-dim); cursor: pointer; font-size: 11px;
+    white-space: nowrap;
+  }
+  .toolbar-btn:hover { background: rgba(255,255,255,0.05); color: var(--text); }
+  .toolbar-btn.active { background: rgba(88,166,255,0.15); color: var(--accent); border-color: var(--accent); }
+  .toolbar-btn.claudio-btn { color: var(--cyan); border-color: rgba(57,197,207,0.3); }
+  .toolbar-btn.claudio-btn:hover { background: rgba(57,197,207,0.1); }
+
+  .new-session-btns {
+    display: flex; gap: 2px; margin-left: 4px; flex-shrink: 0;
+  }
+  .new-session-btns button {
+    padding: 4px 10px;
+    background: none; border: 1px solid var(--border); border-radius: 3px;
+    color: var(--accent); cursor: pointer; font-size: 14px;
+  }
+  .new-session-btns button:hover { background: rgba(88,166,255,0.1); }
+  #resume-tab-btn { font-size: 13px; }
+
+  /* ── Resume picker modal ──────────────────────────── */
+  #resume-overlay {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,0.6);
+    display: flex; align-items: flex-start; justify-content: center;
+    padding-top: 60px;
+    z-index: 90;
+  }
+  #resume-modal {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    width: 560px; max-width: 90vw;
+    max-height: 70vh;
+    display: flex; flex-direction: column;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+  }
+  #resume-modal-header {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px;
+  }
+  #resume-modal-header h3 { margin: 0; font-size: 14px; color: var(--text); flex: 1; }
+  #resume-modal-header .close-modal {
+    background: none; border: none; color: var(--text-dim);
+    cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 4px;
+  }
+  #resume-modal-header .close-modal:hover { color: var(--text); }
+  #resume-search {
+    width: 100%; padding: 8px 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+    color: var(--text); font-size: 13px; outline: none;
+    margin: 8px 16px; width: calc(100% - 32px);
+  }
+  #resume-search:focus { border-color: var(--accent); }
+  #resume-list {
+    flex: 1; overflow-y: auto; padding: 4px 0;
+    min-height: 100px;
+  }
+  .resume-item {
+    padding: 8px 16px;
+    cursor: pointer;
+    display: flex; flex-direction: column; gap: 2px;
+    border-left: 3px solid transparent;
+  }
+  .resume-item:hover { background: rgba(255,255,255,0.03); }
+  .resume-item.selected {
+    background: rgba(88,166,255,0.08);
+    border-left-color: var(--accent);
+  }
+  .resume-item-title {
+    font-size: 13px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .resume-item-meta {
+    font-size: 11px; color: var(--text-dim);
+    display: flex; gap: 12px;
+  }
+  .resume-item-meta .branch { color: var(--green); }
+  #resume-empty {
+    padding: 24px 16px; text-align: center;
+    color: var(--text-dim); font-size: 13px;
+  }
+
+  /* ── Split pane layout ──────────────────────────── */
+  #pane-container {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+    min-height: 0;
+  }
+
+  .split-container {
+    display: flex;
+    flex: 1;
+    overflow: hidden;
+    min-width: 0;
+    min-height: 0;
+  }
+  .split-horizontal { flex-direction: row; }
+  .split-vertical { flex-direction: column; }
+
+  .split-pane {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-width: 0;
+    min-height: 0;
+    flex-shrink: 1;
+    flex-grow: 1;
+  }
+
+  .split-divider {
+    flex-shrink: 0;
+    background: var(--border);
+    transition: background 0.15s;
+  }
+  .split-divider:hover { background: var(--accent); }
+  .split-divider-horizontal { width: 4px; cursor: col-resize; }
+  .split-divider-vertical { height: 4px; cursor: row-resize; }
+
+  /* Pane animations */
+  .split-pane.animating-in {
+    opacity: 0;
+    transition: opacity 0.2s ease-out;
+  }
+  .split-divider.animating-in {
+    opacity: 0;
+    transition: opacity 0.2s ease-out;
+  }
+  .split-pane.animating-out {
+    opacity: 0;
+    transition: opacity 0.15s ease-in;
+  }
+
+  /* Prevent text selection while dragging dividers */
+  body.resizing-split { cursor: col-resize !important; user-select: none !important; }
+  body.resizing-split-v { cursor: row-resize !important; user-select: none !important; }
+
+  .pane {
+    display: flex; flex-direction: column;
+    background: var(--bg);
+    overflow: hidden;
+    border: 2px solid transparent;
+    transition: border-color 0.15s;
+    min-height: 0;
+    flex: 1;
+  }
+  .pane.focused { border-color: var(--accent); }
+  .pane.claudio-pane.focused { border-color: var(--cyan); }
+  .pane.exited { opacity: 0.5; }
+  .pane-header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 2px 8px;
+    background: var(--surface);
+    font-size: 11px;
+    min-height: 22px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .claudio-pane .pane-header {
+    border-bottom-color: rgba(57,197,207,0.3);
+  }
+  .pane-title { font-weight: 600; }
+  .claudio-pane .pane-title { color: var(--cyan); }
+  .pane-profile { color: var(--text-dim); }
+  .pane-status { margin-left: auto; font-size: 10px; }
+  .pane-status .sdot {
+    display: inline-block;
+    width: 5px; height: 5px; border-radius: 50%;
+    margin-right: 3px; vertical-align: middle;
+  }
+  .pane-close {
+    background: none; border: none; color: var(--text-dim);
+    cursor: pointer; font-size: 13px; line-height: 1;
+    padding: 0 2px; opacity: 0.5;
+  }
+  .pane-close:hover { opacity: 1; color: var(--red); }
+  .pane-terminal {
+    flex: 1;
+    overflow: hidden;
+    min-height: 0;
+    padding: 2px;
+  }
+
+  /* ── Maximized state ─────────────────────────────── */
+  .pane-maximized {
+    position: fixed !important;
+    inset: 36px 0 0 0; /* below tab bar */
+    z-index: 50;
+    border: none !important;
+  }
+
+  /* ── Console panel ───────────────────────────────── */
+  #console-panel {
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    height: var(--console-h);
+    transition: height 0.2s;
+    flex-shrink: 0;
+  }
+  #console-panel.collapsed { height: 28px; }
+  #console-header {
+    display: flex; align-items: center;
+    padding: 4px 10px;
+    cursor: pointer; user-select: none;
+    font-size: 12px; font-weight: 600;
+    min-height: 28px; flex-shrink: 0;
+    gap: 8px;
+  }
+  #console-header:hover { background: rgba(255,255,255,0.03); }
+  #console-toggle { color: var(--text-dim); transition: transform 0.2s; }
+  #console-panel.collapsed #console-toggle { transform: rotate(-90deg); }
+  #console-count {
+    background: rgba(88,166,255,0.15);
+    color: var(--accent);
+    font-size: 10px;
+    padding: 1px 6px; border-radius: 8px;
+    min-width: 18px; text-align: center;
+  }
+  #console-body {
+    flex: 1;
+    overflow-y: auto;
+    font-family: "Cascadia Code", "Fira Code", monospace;
+    font-size: 11px;
+    padding: 2px 0;
+    min-height: 0;
+  }
+  #console-panel.collapsed #console-body { display: none; }
+  .log-entry {
+    padding: 1px 10px;
+    display: flex; gap: 8px;
+    line-height: 1.6;
+  }
+  .log-entry:hover { background: rgba(255,255,255,0.02); }
+  .log-time { color: var(--text-dim); flex-shrink: 0; }
+  .log-type {
+    font-weight: 600; flex-shrink: 0;
+    min-width: 70px;
+  }
+  .log-type.hook { color: var(--yellow); }
+  .log-type.session { color: var(--green); }
+  .log-type.bus { color: var(--accent); }
+  .log-type.error { color: var(--red); }
+  .log-data { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── Mute button ──────────────────────────────────── */
+  .toolbar-btn.mute-btn { font-size: 13px; min-width: 32px; text-align: center; }
+  .toolbar-btn.mute-btn.muted { color: var(--red); border-color: rgba(248,81,73,0.3); }
+
+  /* ── Keyboard shortcuts help ────────────────────── */
+  #shortcuts-overlay {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,0.6);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 95;
+  }
+  #shortcuts-modal {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    width: 420px; max-width: 90vw;
+    padding: 16px 20px;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+  }
+  #shortcuts-modal h3 { margin: 0 0 12px 0; font-size: 14px; color: var(--accent); }
+  .shortcut-row {
+    display: flex; justify-content: space-between;
+    padding: 4px 0; font-size: 12px;
+  }
+  .shortcut-row .keys {
+    font-family: "Cascadia Code", "Fira Code", monospace;
+    color: var(--accent); font-size: 11px;
+  }
+  .shortcut-row .desc { color: var(--text-dim); }
+
+  /* ── Fullscreen pane ────────────────────────────── */
+  .pane-fullscreen {
+    position: fixed !important;
+    inset: 0;
+    z-index: 60;
+    border: none !important;
+  }
+</style>
+</head>
+<body>
+
+<div id="auth-overlay">
+  <div id="auth-form">
+    <h2>Claudio</h2>
+    <p>Enter password</p>
+    <div>
+      <input type="password" id="password-input" placeholder="Password" autofocus>
+      <button onclick="submitPassword()">Connect</button>
+    </div>
+    <div id="auth-error"></div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <div id="tab-bar">
+    <div id="tabs"></div>
+    <div class="toolbar-btns">
+      <button class="toolbar-btn" onclick="splitFocused('horizontal')" title="Split horizontally">&#x25EB; H-Split</button>
+      <button class="toolbar-btn" onclick="splitFocused('vertical')" title="Split vertically">&#x2B12; V-Split</button>
+      <button class="toolbar-btn" id="maximize-btn" onclick="toggleMaximize()" title="Maximize focused pane">&#x2B1C; Max</button>
+      <button class="toolbar-btn claudio-btn" onclick="openClaudio()" title="Open Claudio REPL">&#x2699; Claudio</button>
+      <button class="toolbar-btn mute-btn" id="mute-btn" onclick="toggleMute()" title="Toggle sound/notifications">&#x1F50A;</button>
+    </div>
+    <div class="new-session-btns">
+      <button onclick="createSession()" title="New session">+</button>
+      <button id="resume-tab-btn" onclick="showResumePicker()" title="Resume session">&#x21bb;</button>
+    </div>
+  </div>
+
+  <div id="pane-container"></div>
+
+  <div id="console-panel">
+    <div id="console-header" onclick="toggleConsole()">
+      <span id="console-toggle">&#9660;</span>
+      <span>Console</span>
+      <span id="console-count">0</span>
+    </div>
+    <div id="console-body"></div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js" integrity="sha384-J4qzUjBl1FxyLsl/kQPQIOeINsmp17OHYXDOMpMxlKX53ZfYsL+aWHpgArvOuof9" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js" integrity="sha384-XGqKrV8Jrukp1NITJbOEHwg01tNkuXr6uB6YEj69ebpYU3v7FvoGgEg23C1Gcehk" crossorigin="anonymous"></script>
+<script>
+// ── State ──────────────────────────────────────────────────
+let TOKEN = '';
+let sessions = [];
+let eventsWs = null;
+let logCount = 0;
+
+// ── Split tree ─────────────────────────────────────────────
+// SplitNode = { type: 'terminal', paneId, element }
+//           | { type: 'claudio', paneId, element }
+//           | { type: 'split', direction, children: [SplitNode, SplitNode], element }
+let rootNode = null;
+let focusedPaneId = null;
+let isMaximized = false;
+let nextPaneId = 1;
+
+// paneId -> { term, fitAddon, ws, el, status, type: 'terminal'|'claudio', sessionId? }
+const panes = new Map();
+
+// Sessions being split by splitFocused() — prevents double-pane from WS race
+const pendingSplitSessions = new Set();
+
+// Divider drag state
+let isDraggingDivider = false;
+let dividerSplitNode = null;
+let dividerDirection = null;
+
+// ── Page Visibility + Notification State ──────────────────
+let isPageVisible = true;
+let unreadCount = 0;
+const ORIGINAL_TITLE = 'Claudio';
+let isMuted = localStorage.getItem('claudio-muted') === 'true';
+let audioCtx = null;
+let wakeLock = null;
+let isFullscreen = false;
+
+// ── Page Visibility API ───────────────────────────────────
+document.addEventListener('visibilitychange', () => {
+  isPageVisible = document.visibilityState === 'visible';
+  if (isPageVisible) {
+    unreadCount = 0;
+    document.title = ORIGINAL_TITLE;
+    if (navigator.setAppBadge) { try { navigator.clearAppBadge(); } catch {} }
+  }
+});
+
+// ── Tab Title Notifications ───────────────────────────────
+function incrementUnread() {
+  if (isPageVisible) return;
+  unreadCount++;
+  document.title = '(' + unreadCount + ') ' + ORIGINAL_TITLE;
+  if (navigator.setAppBadge) { try { navigator.setAppBadge(unreadCount); } catch {} }
+}
+
+// ── Browser Notifications ─────────────────────────────────
+let notificationPermission = window.Notification ? Notification.permission : 'denied';
+
+function requestNotificationPermission() {
+  if (!window.Notification || notificationPermission === 'granted') return;
+  if (notificationPermission === 'denied') return;
+  Notification.requestPermission().then(p => { notificationPermission = p; });
+}
+
+function sendNotification(title, body, tag, sessionId) {
+  if (isPageVisible || isMuted) return;
+  incrementUnread();
+  if (notificationPermission !== 'granted') return;
+  try {
+    const n = new Notification(title, {
+      body: body,
+      tag: tag || 'claudio-default',
+      icon: 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="%230d1117"/><text x="32" y="44" text-anchor="middle" font-size="36" fill="%2358a6ff" font-family="monospace">C</text></svg>'),
+      silent: true,
+    });
+    n.onclick = () => {
+      window.focus();
+      if (sessionId) {
+        const pid = findPaneIdForSession(sessionId);
+        if (pid != null) focusPane(pid);
+      }
+      n.close();
+    };
+  } catch {}
+}
+
+// ── Web Audio API — Programmatic Sounds ───────────────────
+function getAudioCtx() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; }
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+function playTone(freq, duration, type, gain) {
+  if (isMuted) return;
+  const ctx = getAudioCtx();
+  if (!ctx) return;
+  const osc = ctx.createOscillator();
+  const vol = ctx.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.value = freq;
+  vol.gain.value = gain || 0.12;
+  vol.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+  osc.connect(vol);
+  vol.connect(ctx.destination);
+  osc.start(ctx.currentTime);
+  osc.stop(ctx.currentTime + duration);
+}
+
+function soundSuccess() {
+  playTone(523, 0.12, 'sine', 0.1);
+  setTimeout(() => playTone(659, 0.15, 'sine', 0.1), 120);
+}
+
+function soundError() {
+  playTone(200, 0.25, 'square', 0.08);
+}
+
+function soundAttention() {
+  playTone(880, 0.15, 'sine', 0.12);
+}
+
+function soundSessionExit() {
+  playTone(659, 0.12, 'sine', 0.1);
+  setTimeout(() => playTone(523, 0.15, 'sine', 0.1), 120);
+}
+
+// ── Mute Toggle ───────────────────────────────────────────
+function toggleMute() {
+  isMuted = !isMuted;
+  localStorage.setItem('claudio-muted', isMuted ? 'true' : 'false');
+  updateMuteButton();
+  if (!isMuted) playTone(880, 0.08, 'sine', 0.06);
+}
+
+function updateMuteButton() {
+  const btn = document.getElementById('mute-btn');
+  if (!btn) return;
+  btn.textContent = isMuted ? '\u{1F507}' : '\u{1F50A}';
+  btn.classList.toggle('muted', isMuted);
+  btn.title = isMuted ? 'Unmute sounds & notifications' : 'Mute sounds & notifications';
+}
+
+// ── Keyboard Shortcuts ────────────────────────────────────
+let shortcutsVisible = false;
+
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target || {}).tagName;
+  const isInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+  // Escape: close modals, exit fullscreen, exit maximize
+  if (e.key === 'Escape') {
+    if (shortcutsVisible) { hideShortcuts(); return; }
+    if (isFullscreen) { exitFullscreen(); return; }
+    if (isMaximized) { toggleMaximize(); return; }
+    return;
+  }
+
+  if (!e.ctrlKey) return;
+
+  // Ctrl+1-9: focus pane by tab index
+  if (!e.shiftKey && e.key >= '1' && e.key <= '9') {
+    e.preventDefault();
+    const idx = parseInt(e.key) - 1;
+    const ordered = [];
+    for (const s of sessions) {
+      const pid = findPaneIdForSession(s.id);
+      if (pid != null) ordered.push(pid);
+    }
+    for (const [id, p] of panes) {
+      if (p.type === 'claudio') ordered.push(id);
+    }
+    if (idx < ordered.length) focusPane(ordered[idx]);
+    return;
+  }
+
+  if (!e.shiftKey) return;
+
+  switch (e.key) {
+    case 'H':
+      e.preventDefault();
+      splitFocused('horizontal');
+      break;
+    case 'V':
+      e.preventDefault();
+      splitFocused('vertical');
+      break;
+    case 'W':
+      e.preventDefault();
+      if (focusedPaneId && panes.size > 1) closePane(focusedPaneId);
+      break;
+    case 'M':
+      e.preventDefault();
+      toggleMaximize();
+      break;
+    case 'C':
+      if (!isInput) { e.preventDefault(); openClaudio(); }
+      break;
+    case 'N':
+      e.preventDefault();
+      createSession();
+      break;
+    case 'F':
+      e.preventDefault();
+      toggleFullscreen();
+      break;
+    case '?':
+    case '/':
+      e.preventDefault();
+      toggleShortcuts();
+      break;
+  }
+});
+
+function toggleShortcuts() {
+  if (shortcutsVisible) { hideShortcuts(); return; }
+  showShortcuts();
+}
+
+function showShortcuts() {
+  if (document.getElementById('shortcuts-overlay')) return;
+  shortcutsVisible = true;
+  const shortcuts = [
+    ['Ctrl + 1-9', 'Focus pane by tab index'],
+    ['Ctrl + Shift + H', 'Split horizontally'],
+    ['Ctrl + Shift + V', 'Split vertically'],
+    ['Ctrl + Shift + W', 'Close focused pane'],
+    ['Ctrl + Shift + M', 'Maximize / restore'],
+    ['Ctrl + Shift + F', 'Fullscreen / exit'],
+    ['Ctrl + Shift + C', 'Open Claudio REPL'],
+    ['Ctrl + Shift + N', 'New session'],
+    ['Ctrl + Shift + ?', 'This help'],
+    ['Escape', 'Exit fullscreen / maximize / close modal'],
+  ];
+  const overlay = document.createElement('div');
+  overlay.id = 'shortcuts-overlay';
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) hideShortcuts(); });
+  const modal = document.createElement('div');
+  modal.id = 'shortcuts-modal';
+  modal.innerHTML = '<h3>Keyboard Shortcuts</h3>' +
+    shortcuts.map(([keys, desc]) =>
+      '<div class="shortcut-row"><span class="desc">' + desc + '</span><span class="keys">' + keys + '</span></div>'
+    ).join('');
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+}
+
+function hideShortcuts() {
+  const overlay = document.getElementById('shortcuts-overlay');
+  if (overlay) overlay.remove();
+  shortcutsVisible = false;
+}
+
+// ── Screen Wake Lock ──────────────────────────────────────
+async function acquireWakeLock() {
+  if (!('wakeLock' in navigator)) return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+async function releaseWakeLock() {
+  if (wakeLock) { try { await wakeLock.release(); } catch {} wakeLock = null; }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && hasActiveSession()) acquireWakeLock();
+});
+
+function hasActiveSession() {
+  for (const s of sessions) { if (!s.exited) return true; }
+  return false;
+}
+
+// ── Fullscreen per pane ───────────────────────────────────
+function toggleFullscreen() {
+  if (!focusedPaneId) return;
+  const pane = panes.get(focusedPaneId);
+  if (!pane) return;
+  if (isFullscreen) {
+    exitFullscreen();
+  } else {
+    isFullscreen = true;
+    pane.el.classList.add('pane-fullscreen');
+    setTimeout(refitAll, 50);
+  }
+}
+
+function exitFullscreen() {
+  if (!isFullscreen) return;
+  isFullscreen = false;
+  for (const [, p] of panes) p.el.classList.remove('pane-fullscreen');
+  setTimeout(refitAll, 50);
+}
+
+// ── Clipboard Integration ─────────────────────────────────
+function copyTerminalSelection() {
+  if (!focusedPaneId) return;
+  const pane = panes.get(focusedPaneId);
+  if (!pane) return;
+  const sel = pane.term.getSelection();
+  if (sel) {
+    navigator.clipboard.writeText(sel).then(() => {
+      logConsole('bus', 'Copied ' + sel.length + ' chars to clipboard');
+    }).catch(() => {});
+  }
+}
+
+async function pasteToTerminal() {
+  if (!focusedPaneId) return;
+  const pane = panes.get(focusedPaneId);
+  if (!pane || pane.ws.readyState !== WebSocket.OPEN) return;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) pane.ws.send(JSON.stringify({ type: 'input', data: text }));
+  } catch {}
+}
+
+// ── Auth ───────────────────────────────────────────────────
+function getTokenFromHash() {
+  const hash = location.hash.slice(1);
+  return new URLSearchParams(hash).get('token') || '';
+}
+
+async function submitPassword() {
+  const input = document.getElementById('password-input');
+  const password = input.value.trim();
+  if (!password) return;
+  const errEl = document.getElementById('auth-error');
+  errEl.textContent = '';
+  try {
+    const res = await fetch(location.origin + '/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      errEl.textContent = data.error || 'Login failed';
+      return;
+    }
+    const data = await res.json();
+    TOKEN = data.token;
+    localStorage.setItem('claudio-token', TOKEN);
+    // Clear hash so token isn't visible in URL bar
+    history.replaceState(null, '', location.pathname);
+    connect();
+  } catch {
+    errEl.textContent = 'Connection failed';
+  }
+}
+
+async function connect() {
+  document.getElementById('auth-overlay').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  requestNotificationPermission();
+  updateMuteButton();
+  connectEvents();
+  await initLayout();
+  acquireWakeLock();
+}
+
+// ── Pane creation ──────────────────────────────────────────
+function createTerminalPane(sessionId, profile, parentEl) {
+  const paneId = nextPaneId++;
+  const el = document.createElement('div');
+  el.className = 'pane';
+  el.dataset.paneId = paneId;
+
+  const header = document.createElement('div');
+  header.className = 'pane-header';
+  header.innerHTML =
+    '<span class="pane-title">' + esc(sessionId) + '</span>' +
+    '<span class="pane-profile">' + esc(profile || '') + '</span>' +
+    '<span class="pane-status"><span class="sdot" style="background:var(--yellow)"></span>connecting</span>' +
+    '<button class="pane-close" onclick="closePane(' + paneId + ')" title="Close pane">&times;</button>';
+  el.appendChild(header);
+
+  const termContainer = document.createElement('div');
+  termContainer.className = 'pane-terminal';
+  el.appendChild(termContainer);
+  parentEl.appendChild(el);
+
+  // xterm
+  const term = new Terminal({
+    cursorBlink: true,
+    fontSize: 13,
+    fontFamily: '"Cascadia Code", "Fira Code", "JetBrains Mono", Menlo, monospace',
+    theme: {
+      background: '#0d1117',
+      foreground: '#c9d1d9',
+      cursor: '#58a6ff',
+      selectionBackground: 'rgba(88,166,255,0.3)',
+    },
+    allowProposedApi: true,
+  });
+  const fitAddon = new FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(termContainer);
+
+  // WS with auto-reconnect
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let sessionExited = false;
+
+  function connectTerminalWs() {
+    const ws = new WebSocket(proto + '//' + location.host + '/ws/terminal/' + encodeURIComponent(sessionId) + '?token=' + TOKEN);
+    const pane = panes.get(paneId);
+    if (pane) pane.ws = ws;
+
+    ws.onopen = () => {
+      setPaneStatus(paneId, 'connected');
+      fitAddon.fit();
+      const dims = fitAddon.proposeDimensions();
+      if (dims) ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }));
+    };
+
+    ws.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'output' || msg.type === 'scrollback') {
+          term.write(msg.data);
+        } else if (msg.type === 'session-exit') {
+          sessionExited = true;
+          el.classList.add('exited');
+          setPaneStatus(paneId, 'exited');
+          term.write('\r\n\x1b[2m[Session exited with code ' + msg.code + ']\x1b[0m\r\n');
+        }
+      } catch {}
+    };
+
+    ws.onclose = () => {
+      if (!panes.has(paneId) || sessionExited) {
+        if (panes.has(paneId)) setPaneStatus(paneId, 'disconnected');
+        return;
+      }
+      setPaneStatus(paneId, 'disconnected');
+      term.write('\r\n\x1b[2m[Connection lost — reconnecting...]\x1b[0m\r\n');
+      setTimeout(() => {
+        if (panes.has(paneId) && !sessionExited) connectTerminalWs();
+      }, 3000);
+    };
+
+    return ws;
+  }
+
+  const ws = connectTerminalWs();
+
+  term.onData((data) => {
+    const pane = panes.get(paneId);
+    if (pane && pane.ws.readyState === WebSocket.OPEN) {
+      pane.ws.send(JSON.stringify({ type: 'input', data }));
+    }
+  });
+
+  term.onResize(({ cols, rows }) => {
+    const pane = panes.get(paneId);
+    if (pane && pane.ws.readyState === WebSocket.OPEN) {
+      pane.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
+  });
+
+  el.addEventListener('mousedown', () => focusPane(paneId));
+  el.addEventListener('touchstart', () => focusPane(paneId), { passive: true });
+
+  // ResizeObserver for accurate fit on split drag + window resize
+  const ro = new ResizeObserver(() => { try { fitAddon.fit(); } catch {} });
+  ro.observe(termContainer);
+
+  panes.set(paneId, { term, fitAddon, ws, el, status: 'connecting', type: 'terminal', sessionId, resizeObserver: ro });
+  return paneId;
+}
+
+function createClaudioPane(parentEl) {
+  const paneId = nextPaneId++;
+  const el = document.createElement('div');
+  el.className = 'pane claudio-pane';
+  el.dataset.paneId = paneId;
+
+  const header = document.createElement('div');
+  header.className = 'pane-header';
+  header.innerHTML =
+    '<span class="pane-title">Claudio REPL</span>' +
+    '<span class="pane-status"><span class="sdot" style="background:var(--yellow)"></span>connecting</span>' +
+    '<button class="pane-close" onclick="closePane(' + paneId + ')" title="Close pane">&times;</button>';
+  el.appendChild(header);
+
+  const termContainer = document.createElement('div');
+  termContainer.className = 'pane-terminal';
+  el.appendChild(termContainer);
+  parentEl.appendChild(el);
+
+  // xterm
+  const term = new Terminal({
+    cursorBlink: true,
+    fontSize: 13,
+    fontFamily: '"Cascadia Code", "Fira Code", "JetBrains Mono", Menlo, monospace',
+    theme: {
+      background: '#0a1218',
+      foreground: '#c9d1d9',
+      cursor: '#39c5cf',
+      selectionBackground: 'rgba(57,197,207,0.3)',
+    },
+    allowProposedApi: true,
+  });
+  const fitAddon = new FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(termContainer);
+
+  // WS to /ws/claudio with auto-reconnect
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+
+  function connectClaudioWs() {
+    const ws = new WebSocket(proto + '//' + location.host + '/ws/claudio?token=' + TOKEN);
+    const pane = panes.get(paneId);
+    if (pane) pane.ws = ws;
+
+    ws.onopen = () => {
+      setPaneStatus(paneId, 'connected');
+      fitAddon.fit();
+      const dims = fitAddon.proposeDimensions();
+      if (dims) ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }));
+    };
+
+    ws.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'output') {
+          term.write(msg.data);
+        }
+      } catch {}
+    };
+
+    ws.onclose = () => {
+      if (!panes.has(paneId)) return;
+      setPaneStatus(paneId, 'disconnected');
+      term.write('\r\n\x1b[2m[Connection lost — reconnecting...]\x1b[0m\r\n');
+      setTimeout(() => {
+        if (panes.has(paneId)) connectClaudioWs();
+      }, 3000);
+    };
+
+    return ws;
+  }
+
+  const ws = connectClaudioWs();
+
+  term.onData((data) => {
+    const pane = panes.get(paneId);
+    if (pane && pane.ws.readyState === WebSocket.OPEN) {
+      pane.ws.send(JSON.stringify({ type: 'input', data }));
+    }
+  });
+
+  el.addEventListener('mousedown', () => focusPane(paneId));
+  el.addEventListener('touchstart', () => focusPane(paneId), { passive: true });
+
+  const ro = new ResizeObserver(() => { try { fitAddon.fit(); } catch {} });
+  ro.observe(termContainer);
+
+  panes.set(paneId, { term, fitAddon, ws, el, status: 'connecting', type: 'claudio', resizeObserver: ro });
+  return paneId;
+}
+
+// ── Pane utilities ─────────────────────────────────────────
+function removePane(paneId) {
+  const pane = panes.get(paneId);
+  if (!pane) return;
+  panes.delete(paneId);  // Delete first so onclose doesn't trigger reconnect
+  if (pane.resizeObserver) pane.resizeObserver.disconnect();
+  pane.ws.close();
+  pane.term.dispose();
+  pane.el.remove();
+}
+
+function focusPane(paneId) {
+  if (focusedPaneId === paneId) return;
+  for (const [, p] of panes) p.el.classList.remove('focused');
+  const pane = panes.get(paneId);
+  if (!pane) return;
+  pane.el.classList.add('focused');
+  pane.term.focus();
+  focusedPaneId = paneId;
+  updateTabs();
+  saveLayout();
+}
+
+function setPaneStatus(paneId, status) {
+  const pane = panes.get(paneId);
+  if (!pane) return;
+  pane.status = status;
+  const el = pane.el.querySelector('.pane-status');
+  if (!el) return;
+  const colors = { connected: 'var(--green)', disconnected: 'var(--red)', connecting: 'var(--yellow)', exited: 'var(--red)' };
+  el.innerHTML = '<span class="sdot" style="background:' + (colors[status] || colors.disconnected) + '"></span>' + status;
+}
+
+function refitAll() {
+  for (const [, p] of panes) {
+    try { p.fitAddon.fit(); } catch {}
+  }
+}
+
+// ── Split tree operations ──────────────────────────────────
+function findNodeByPaneId(node, paneId) {
+  if (!node) return null;
+  if (node.type === 'terminal' || node.type === 'claudio') {
+    return node.paneId === paneId ? node : null;
+  }
+  return findNodeByPaneId(node.children[0], paneId) || findNodeByPaneId(node.children[1], paneId);
+}
+
+function findParentNode(root, target) {
+  if (!root || root.type !== 'split') return null;
+  if (root.children[0] === target) return { parent: root, index: 0 };
+  if (root.children[1] === target) return { parent: root, index: 1 };
+  return findParentNode(root.children[0], target) || findParentNode(root.children[1], target);
+}
+
+function splitFocused(direction) {
+  if (!focusedPaneId || !rootNode) return;
+  const focusedPane = panes.get(focusedPaneId);
+  if (!focusedPane) return;
+
+  // Create a new session to put in the new pane
+  const sessionName = 'session-' + Date.now();
+  // Mark pending so WS session-list update doesn't also create a pane (race condition)
+  pendingSplitSessions.add(sessionName);
+  doCreateSession(sessionName).then(() => {
+    splitNode(focusedPaneId, direction, null, sessionName);
+    pendingSplitSessions.delete(sessionName);
+  }).catch(() => {
+    pendingSplitSessions.delete(sessionName);
+    logConsole('error', 'Failed to create session for split');
+  });
+}
+
+function splitNode(targetPaneId, direction, callback, newSessionId) {
+  const targetNode = findNodeByPaneId(rootNode, targetPaneId);
+  if (!targetNode) return;
+
+  const pane = panes.get(targetPaneId);
+  if (!pane) return;
+
+  const container = document.getElementById('pane-container');
+
+  // Create split container
+  const splitContainer = document.createElement('div');
+  splitContainer.className = 'split-container split-' + direction;
+
+  // Existing pane wrapper
+  const existingWrapper = document.createElement('div');
+  existingWrapper.className = 'split-pane';
+  existingWrapper.style.flexBasis = '50%';
+
+  // New pane wrapper
+  const newWrapper = document.createElement('div');
+  newWrapper.className = 'split-pane animating-in';
+  newWrapper.style.flexBasis = '50%';
+
+  // Move existing pane element into wrapper
+  existingWrapper.appendChild(pane.el);
+
+  // Create new pane in new wrapper
+  let newPaneId;
+  if (newSessionId) {
+    newPaneId = createTerminalPane(newSessionId, '', newWrapper);
+  } else {
+    newPaneId = createClaudioPane(newWrapper);
+  }
+
+  // Create split node
+  const newSplitNode = {
+    type: 'split',
+    direction: direction,
+    children: [
+      { type: targetNode.type, paneId: targetPaneId, element: existingWrapper },
+      { type: newSessionId ? 'terminal' : 'claudio', paneId: newPaneId, element: newWrapper },
+    ],
+    element: null, // set below
+  };
+
+  // Create divider
+  const divider = document.createElement('div');
+  divider.className = 'split-divider split-divider-' + direction + ' animating-in';
+  divider.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    isDraggingDivider = true;
+    dividerSplitNode = newSplitNode;
+    dividerDirection = direction;
+    document.body.classList.add(direction === 'horizontal' ? 'resizing-split' : 'resizing-split-v');
+  });
+
+  // Assemble DOM
+  splitContainer.appendChild(existingWrapper);
+  splitContainer.appendChild(divider);
+  splitContainer.appendChild(newWrapper);
+
+  // Replace in tree
+  if (rootNode === targetNode) {
+    container.innerHTML = '';
+    container.appendChild(splitContainer);
+    newSplitNode.element = splitContainer;
+    rootNode = newSplitNode;
+  } else {
+    const parentInfo = findParentNode(rootNode, targetNode);
+    if (parentInfo && parentInfo.parent.type === 'split') {
+      const parent = parentInfo.parent;
+      const oldElement = targetNode.element;
+
+      // Preserve flex-basis
+      const oldFlexBasis = oldElement.style.flexBasis;
+      oldElement.innerHTML = '';
+      oldElement.appendChild(splitContainer);
+      newSplitNode.element = oldElement;
+      if (oldFlexBasis) oldElement.style.flexBasis = oldFlexBasis;
+      parent.children[parentInfo.index] = newSplitNode;
+    }
+  }
+
+  // Trigger animation
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      newWrapper.classList.remove('animating-in');
+      divider.classList.remove('animating-in');
+      setTimeout(() => {
+        refitAll();
+        saveLayout();
+      }, 220);
+    });
+  });
+
+  // Focus the new pane
+  focusPane(newPaneId);
+  if (callback) callback(newPaneId);
+}
+
+function closePane(paneId) {
+  if (!rootNode) return;
+  // Don't close if it's the only pane
+  if (panes.size <= 1) return;
+
+  const targetNode = findNodeByPaneId(rootNode, paneId);
+  if (!targetNode) return;
+
+  // If it's the root and it's a leaf, can't close
+  if (rootNode === targetNode) return;
+
+  const parentInfo = findParentNode(rootNode, targetNode);
+  if (!parentInfo) return;
+
+  const parent = parentInfo.parent;
+  if (parent.type !== 'split') return;
+
+  const container = document.getElementById('pane-container');
+
+  // Animate out
+  targetNode.element.classList.add('animating-out');
+
+  setTimeout(() => {
+    // Remove pane
+    removePane(paneId);
+
+    // Get sibling
+    const siblingIndex = parentInfo.index === 0 ? 1 : 0;
+    const sibling = parent.children[siblingIndex];
+
+    // Replace parent with sibling
+    const grandparentInfo = findParentNode(rootNode, parent);
+
+    if (!grandparentInfo) {
+      // Parent is root — sibling becomes new root
+      container.innerHTML = '';
+
+      if (sibling.type === 'split') {
+        container.appendChild(sibling.element);
+      } else {
+        // Leaf node — put its pane element directly in container
+        const siblingPane = panes.get(sibling.paneId);
+        if (siblingPane) {
+          container.appendChild(siblingPane.el);
+          sibling.element = container;
+        }
+      }
+      rootNode = sibling;
+    } else {
+      // Replace parent in grandparent
+      if (grandparentInfo.parent.type === 'split') {
+        const parentElement = parent.element;
+        // Move sibling's content into parent's spot
+        parentElement.innerHTML = '';
+        if (sibling.type === 'split') {
+          parentElement.appendChild(sibling.element);
+        } else {
+          const siblingPane = panes.get(sibling.paneId);
+          if (siblingPane) {
+            parentElement.appendChild(siblingPane.el);
+            sibling.element = parentElement;
+          }
+        }
+        grandparentInfo.parent.children[grandparentInfo.index] = sibling;
+      }
+    }
+
+    // Focus another pane
+    if (focusedPaneId === paneId) {
+      const remaining = Array.from(panes.keys());
+      if (remaining.length > 0) focusPane(remaining[0]);
+    }
+
+    refitAll();
+    saveLayout();
+  }, 200);
+}
+
+// ── Maximize ───────────────────────────────────────────────
+function toggleMaximize() {
+  if (!focusedPaneId) return;
+  const pane = panes.get(focusedPaneId);
+  if (!pane) return;
+
+  isMaximized = !isMaximized;
+  const btn = document.getElementById('maximize-btn');
+
+  if (isMaximized) {
+    pane.el.classList.add('pane-maximized');
+    btn.classList.add('active');
+    btn.title = 'Restore';
+  } else {
+    pane.el.classList.remove('pane-maximized');
+    btn.classList.remove('active');
+    btn.title = 'Maximize focused pane';
+  }
+
+  setTimeout(refitAll, 50);
+}
+
+// ── Claudio REPL ───────────────────────────────────────────
+function openClaudio() {
+  // Check if there's already a Claudio pane
+  for (const [id, p] of panes) {
+    if (p.type === 'claudio') {
+      focusPane(id);
+      return;
+    }
+  }
+
+  if (!rootNode) {
+    // No panes yet — create as root
+    const container = document.getElementById('pane-container');
+    container.innerHTML = '';
+    const wrapper = document.createElement('div');
+    wrapper.className = 'split-pane';
+    wrapper.style.flex = '1';
+    container.appendChild(wrapper);
+    const paneId = createClaudioPane(wrapper);
+    rootNode = { type: 'claudio', paneId: paneId, element: wrapper };
+    focusPane(paneId);
+  } else if (focusedPaneId) {
+    // Split the focused pane
+    splitNode(focusedPaneId, 'horizontal', null, null);
+  }
+}
+
+// ── Layout persistence ─────────────────────────────────────
+function serializeLayout(node) {
+  if (!node) return { type: 'terminal' };
+  if (node.type === 'terminal') return { type: 'terminal', sessionId: panes.get(node.paneId)?.sessionId };
+  if (node.type === 'claudio') return { type: 'claudio' };
+  // split
+  const sizes = [50, 50];
+  if (node.children && node.children[0] && node.children[0].element) {
+    const fb = node.children[0].element.style.flexBasis;
+    if (fb && fb.endsWith('%')) {
+      sizes[0] = parseFloat(fb);
+      sizes[1] = 100 - sizes[0];
+    }
+  }
+  return {
+    type: 'split',
+    direction: node.direction,
+    sizes: sizes,
+    children: [serializeLayout(node.children[0]), serializeLayout(node.children[1])],
+  };
+}
+
+function saveLayout() {
+  if (!rootNode) return;
+  try {
+    const focusedSession = focusedPaneId != null ? (panes.get(focusedPaneId)?.sessionId || null) : null;
+    localStorage.setItem('claudio-layout', JSON.stringify({
+      layout: serializeLayout(rootNode),
+      focusedSession: focusedSession,
+    }));
+  } catch {}
+}
+
+function restoreLayout(layout, parentEl, liveSessions, restoredSessions) {
+  if (!layout) return null;
+
+  if (layout.type === 'terminal') {
+    const sessionId = layout.sessionId;
+    if (!sessionId || !liveSessions.has(sessionId)) return null;
+    const session = liveSessions.get(sessionId);
+    const paneId = createTerminalPane(sessionId, session.profile || '', parentEl);
+    restoredSessions.add(sessionId);
+    return { type: 'terminal', paneId: paneId, element: parentEl };
+  }
+
+  if (layout.type === 'claudio') {
+    const paneId = createClaudioPane(parentEl);
+    return { type: 'claudio', paneId: paneId, element: parentEl };
+  }
+
+  if (layout.type === 'split') {
+    const splitContainer = document.createElement('div');
+    splitContainer.className = 'split-container split-' + layout.direction;
+
+    const firstWrapper = document.createElement('div');
+    firstWrapper.className = 'split-pane';
+    firstWrapper.style.flexBasis = layout.sizes[0] + '%';
+
+    const divider = document.createElement('div');
+    divider.className = 'split-divider split-divider-' + layout.direction;
+
+    const secondWrapper = document.createElement('div');
+    secondWrapper.className = 'split-pane';
+    secondWrapper.style.flexBasis = layout.sizes[1] + '%';
+
+    splitContainer.appendChild(firstWrapper);
+    splitContainer.appendChild(divider);
+    splitContainer.appendChild(secondWrapper);
+    parentEl.appendChild(splitContainer);
+
+    const first = restoreLayout(layout.children[0], firstWrapper, liveSessions, restoredSessions);
+    const second = restoreLayout(layout.children[1], secondWrapper, liveSessions, restoredSessions);
+
+    // If either child failed to restore, collapse
+    if (!first && !second) return null;
+    if (!first) return second;
+    if (!second) return first;
+
+    const splitNode = {
+      type: 'split',
+      direction: layout.direction,
+      children: [first, second],
+      element: splitContainer,
+    };
+
+    divider.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      isDraggingDivider = true;
+      dividerSplitNode = splitNode;
+      dividerDirection = layout.direction;
+      document.body.classList.add(layout.direction === 'horizontal' ? 'resizing-split' : 'resizing-split-v');
+    });
+
+    return splitNode;
+  }
+
+  return null;
+}
+
+// ── Tab Bar ────────────────────────────────────────────────
+function updateTabs() {
+  const tabsEl = document.getElementById('tabs');
+  tabsEl.innerHTML = '';
+
+  // Session tabs
+  for (const s of sessions) {
+    const paneId = findPaneIdForSession(s.id);
+    const tab = document.createElement('div');
+    const cls = 'tab' + (paneId === focusedPaneId ? ' focused' : '') + (s.exited ? ' exited' : '');
+    tab.className = cls;
+    tab.innerHTML =
+      '<span class="dot"></span>' +
+      '<span>' + esc(s.id) + '</span>' +
+      '<button class="close-btn" title="Kill session">&times;</button>';
+    tab.addEventListener('click', (e) => {
+      if (e.target.closest('.close-btn')) { killSession(s.id); return; }
+      if (s.exited) return;
+      if (paneId != null) { focusPane(paneId); return; }
+      // No pane exists — re-attach by creating a new pane for this session
+      ensurePaneForSession(s.id, s.profile);
+    });
+    tabsEl.appendChild(tab);
+  }
+
+  // Claudio tab (if open)
+  for (const [id, p] of panes) {
+    if (p.type === 'claudio') {
+      const tab = document.createElement('div');
+      tab.className = 'tab claudio-tab' + (id === focusedPaneId ? ' focused' : '');
+      tab.innerHTML =
+        '<span class="dot"></span>' +
+        '<span>Claudio</span>' +
+        '<button class="close-btn" title="Close REPL">&times;</button>';
+      tab.addEventListener('click', (e) => {
+        if (e.target.closest('.close-btn')) { closePane(id); return; }
+        focusPane(id);
+      });
+      tabsEl.appendChild(tab);
+    }
+  }
+}
+
+function findPaneIdForSession(sessionId) {
+  for (const [id, p] of panes) {
+    if (p.type === 'terminal' && p.sessionId === sessionId) return id;
+  }
+  return null;
+}
+
+// ── Console ────────────────────────────────────────────────
+function logConsole(type, text) {
+  const body = document.getElementById('console-body');
+  const entry = document.createElement('div');
+  entry.className = 'log-entry';
+  const now = new Date();
+  const time = now.toLocaleTimeString('en-US', { hour12: false });
+  const typeClass = type.startsWith('hook') ? 'hook' : type.startsWith('session') ? 'session' : type === 'error' ? 'error' : 'bus';
+  entry.innerHTML =
+    '<span class="log-time">' + time + '</span>' +
+    '<span class="log-type ' + typeClass + '">' + esc(type) + '</span>' +
+    '<span class="log-data">' + esc(text) + '</span>';
+  body.appendChild(entry);
+  while (body.children.length > 500) body.removeChild(body.firstChild);
+  body.scrollTop = body.scrollHeight;
+  logCount++;
+  document.getElementById('console-count').textContent = Math.min(logCount, 999);
+}
+
+function toggleConsole() {
+  const panel = document.getElementById('console-panel');
+  panel.classList.toggle('collapsed');
+  requestAnimationFrame(refitAll);
+}
+
+// ── Events WebSocket ───────────────────────────────────────
+function connectEvents() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  eventsWs = new WebSocket(proto + '//' + location.host + '/ws/events?token=' + TOKEN);
+
+  eventsWs.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data);
+
+      if (msg.type === 'sessions') {
+        sessions = msg.list;
+        // Create panes for new sessions that don't have one
+        for (const s of sessions) {
+          if (!findPaneIdForSession(s.id) && !s.exited) {
+            ensurePaneForSession(s.id, s.profile);
+          }
+        }
+        // Mark exited panes
+        for (const s of sessions) {
+          if (s.exited) {
+            const pid = findPaneIdForSession(s.id);
+            if (pid != null) {
+              panes.get(pid).el.classList.add('exited');
+              setPaneStatus(pid, 'exited');
+            }
+          }
+        }
+        updateTabs();
+      }
+      else if (msg.type === 'hook') {
+        const tool = msg.tool ? ': ' + msg.tool : '';
+        logConsole('hook', msg.event + tool + ' [' + (msg.session || '?') + ']');
+        // Notify on hook errors
+        if (msg.event === 'Notification') {
+          soundAttention();
+          sendNotification('Claudio', 'Notification from ' + (msg.session || 'agent'), 'hook-' + msg.session, msg.session);
+        }
+      }
+      else if (msg.type === 'bus' && msg.changes) {
+        for (const [key, value] of Object.entries(msg.changes)) {
+          const display = typeof value === 'object' ? JSON.stringify(value) : String(value);
+          logConsole('bus', key + ' = ' + display);
+        }
+      }
+      else if (msg.type === 'session.created') {
+        logConsole('session', 'created: ' + msg.id + ' [' + msg.profile + ']');
+        soundSuccess();
+        // Acquire wake lock when sessions are active
+        acquireWakeLock();
+      }
+      else if (msg.type === 'session.exited') {
+        logConsole('session', 'exited: ' + msg.id + ' (code ' + msg.code + ')');
+        soundSessionExit();
+        sendNotification('Session Exited', msg.id + ' exited (code ' + msg.code + ')', 'exit-' + msg.id, msg.id);
+        // Release wake lock if no active sessions
+        if (!hasActiveSession()) releaseWakeLock();
+      }
+      else if (msg.type === 'session.switched') {
+        logConsole('session', 'local switch: ' + msg.from + ' -> ' + msg.to);
+      }
+      else if (msg.type === 'reload') {
+        logConsole('session', 'Hot reload: refreshing...');
+        setTimeout(() => location.reload(), 300);
+      }
+    } catch {}
+  };
+
+  eventsWs.onclose = () => {
+    logConsole('error', 'events WS disconnected, reconnecting...');
+    soundError();
+    sendNotification('Claudio', 'Connection lost — reconnecting...', 'ws-disconnect');
+    setTimeout(connectEvents, 3000);
+  };
+}
+
+// ── Session Actions ────────────────────────────────────────
+async function initLayout() {
+  // Fetch live sessions from server
+  try {
+    const res = await fetch(location.origin + '/api/sessions', {
+      headers: { 'Authorization': 'Bearer ' + TOKEN }
+    });
+    if (res.status === 401) {
+      document.getElementById('app').classList.add('hidden');
+      document.getElementById('auth-overlay').classList.remove('hidden');
+      document.getElementById('auth-error').textContent = 'Session expired — please log in again';
+      return;
+    }
+    sessions = await res.json();
+  } catch {
+    logConsole('error', 'Failed to fetch sessions');
+    return;
+  }
+
+  const container = document.getElementById('pane-container');
+  const liveSessions = new Map(sessions.filter(s => !s.exited).map(s => [s.id, s]));
+  const restoredSessions = new Set();
+
+  // Try restoring saved layout
+  try {
+    const saved = JSON.parse(localStorage.getItem('claudio-layout') || 'null');
+    if (saved && saved.layout) {
+      rootNode = restoreLayout(saved.layout, container, liveSessions, restoredSessions);
+
+      // Restore focused session
+      if (saved.focusedSession) {
+        const pid = findPaneIdForSession(saved.focusedSession);
+        if (pid != null) focusPane(pid);
+      }
+    }
+  } catch {}
+
+  // Create panes for any live sessions not in the restored layout
+  for (const s of sessions) {
+    if (!s.exited && !restoredSessions.has(s.id) && !findPaneIdForSession(s.id)) {
+      ensurePaneForSession(s.id, s.profile);
+    }
+  }
+
+  // Mark exited sessions
+  for (const s of sessions) {
+    if (s.exited) {
+      const pid = findPaneIdForSession(s.id);
+      if (pid != null) {
+        panes.get(pid).el.classList.add('exited');
+        setPaneStatus(pid, 'exited');
+      }
+    }
+  }
+
+  updateTabs();
+
+  // Auto-focus first pane if nothing focused
+  if (focusedPaneId == null && panes.size > 0) {
+    focusPane(panes.keys().next().value);
+  }
+}
+
+function ensurePaneForSession(sessionId, profile) {
+  // If we already have a pane for this session, or splitFocused() is handling it, skip
+  if (findPaneIdForSession(sessionId)) return;
+  if (pendingSplitSessions.has(sessionId)) return;
+
+  const container = document.getElementById('pane-container');
+
+  if (!rootNode) {
+    // First pane — create as root
+    const wrapper = document.createElement('div');
+    wrapper.className = 'split-pane';
+    wrapper.style.flex = '1';
+    container.appendChild(wrapper);
+    const paneId = createTerminalPane(sessionId, profile, wrapper);
+    rootNode = { type: 'terminal', paneId: paneId, element: wrapper };
+    focusPane(paneId);
+  } else {
+    // Auto-split the focused pane horizontally to add the new session
+    const targetPaneId = focusedPaneId || panes.keys().next().value;
+    if (targetPaneId) {
+      splitNode(targetPaneId, 'horizontal', null, sessionId);
+    }
+  }
+}
+
+async function createSession() {
+  const id = prompt('Session name:');
+  if (!id) return;
+  await doCreateSession(id);
+}
+
+async function doCreateSession(id) {
+  try {
+    await fetch(location.origin + '/api/sessions', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+  } catch {
+    logConsole('error', 'Failed to create session');
+  }
+}
+
+async function killSession(id) {
+  if (!confirm('Kill session "' + id + '"?')) return;
+  try {
+    await fetch(location.origin + '/api/sessions/' + encodeURIComponent(id), {
+      method: 'DELETE',
+      headers: { 'Authorization': 'Bearer ' + TOKEN },
+    });
+  } catch {
+    logConsole('error', 'Failed to kill session');
+  }
+}
+
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+// ── Resume session picker ──────────────────────────────────
+let resumeData = [];
+let resumeSelectedIdx = -1;
+
+function timeAgo(ts) {
+  const diff = Date.now() - ts;
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return mins + 'm ago';
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return hrs + 'h ago';
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return days + 'd ago';
+  return new Date(ts).toLocaleDateString();
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(0) + ' KB';
+  return (bytes / 1048576).toFixed(1) + ' MB';
+}
+
+async function showResumePicker() {
+  // Remove existing overlay if any
+  const existing = document.getElementById('resume-overlay');
+  if (existing) { existing.remove(); return; }
+
+  // Fetch sessions
+  let data;
+  try {
+    const res = await fetch(location.origin + '/api/claude-sessions', {
+      headers: { 'Authorization': 'Bearer ' + TOKEN },
+    });
+    if (!res.ok) { logConsole('error', 'Failed to fetch Claude sessions'); return; }
+    data = await res.json();
+  } catch {
+    logConsole('error', 'Failed to fetch Claude sessions');
+    return;
+  }
+
+  resumeData = data;
+  resumeSelectedIdx = data.length > 0 ? 0 : -1;
+
+  // Build modal
+  const overlay = document.createElement('div');
+  overlay.id = 'resume-overlay';
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeResumePicker(); });
+
+  const modal = document.createElement('div');
+  modal.id = 'resume-modal';
+
+  const header = document.createElement('div');
+  header.id = 'resume-modal-header';
+  header.innerHTML = '<h3>Resume Session</h3><button class="close-modal" onclick="closeResumePicker()">&times;</button>';
+  modal.appendChild(header);
+
+  const search = document.createElement('input');
+  search.id = 'resume-search';
+  search.type = 'text';
+  search.placeholder = 'Filter sessions...';
+  search.addEventListener('input', () => filterResumeSessions(search.value));
+  modal.appendChild(search);
+
+  const list = document.createElement('div');
+  list.id = 'resume-list';
+  modal.appendChild(list);
+
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+
+  renderResumeSessions(data);
+  search.focus();
+
+  // Keyboard navigation
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') { closeResumePicker(); return; }
+    const visible = getVisibleResumeItems();
+    if (!visible.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      resumeSelectedIdx = Math.min(resumeSelectedIdx + 1, visible.length - 1);
+      highlightResumeItem(visible);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      resumeSelectedIdx = Math.max(resumeSelectedIdx - 1, 0);
+      highlightResumeItem(visible);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (resumeSelectedIdx >= 0 && resumeSelectedIdx < visible.length) {
+        const sessionId = visible[resumeSelectedIdx].dataset.sessionId;
+        const slug = visible[resumeSelectedIdx].dataset.slug || null;
+        closeResumePicker();
+        doResumeSession(sessionId, slug);
+      }
+    }
+  };
+  document.addEventListener('keydown', onKeyDown);
+  overlay._keyHandler = onKeyDown;
+}
+
+function getVisibleResumeItems() {
+  const list = document.getElementById('resume-list');
+  if (!list) return [];
+  return Array.from(list.querySelectorAll('.resume-item:not(.hidden)'));
+}
+
+function highlightResumeItem(visible) {
+  if (!visible) visible = getVisibleResumeItems();
+  visible.forEach((el, i) => el.classList.toggle('selected', i === resumeSelectedIdx));
+  if (visible[resumeSelectedIdx]) {
+    visible[resumeSelectedIdx].scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function renderResumeSessions(data) {
+  const list = document.getElementById('resume-list');
+  if (!list) return;
+  list.innerHTML = '';
+
+  if (data.length === 0) {
+    list.innerHTML = '<div id="resume-empty">No resumable sessions found</div>';
+    return;
+  }
+
+  data.forEach((s, i) => {
+    const item = document.createElement('div');
+    item.className = 'resume-item' + (i === 0 ? ' selected' : '');
+    item.dataset.sessionId = s.sessionId;
+    item.dataset.slug = s.slug || '';
+    item.dataset.searchText = ((s.title || '') + ' ' + (s.slug || '') + ' ' + (s.gitBranch || '')).toLowerCase();
+
+    const title = document.createElement('div');
+    title.className = 'resume-item-title';
+    title.textContent = s.title || s.slug || s.sessionId.slice(0, 12);
+    item.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'resume-item-meta';
+    const parts = [];
+    parts.push('<span>' + timeAgo(s.lastActivity) + '</span>');
+    if (s.gitBranch) parts.push('<span class="branch">' + esc(s.gitBranch) + '</span>');
+    parts.push('<span>' + s.messageCount + ' msgs</span>');
+    parts.push('<span>' + formatSize(s.sizeBytes) + '</span>');
+    if (s.slug) parts.push('<span>' + esc(s.slug) + '</span>');
+    meta.innerHTML = parts.join('');
+    item.appendChild(meta);
+
+    item.addEventListener('click', () => {
+      closeResumePicker();
+      doResumeSession(s.sessionId, s.slug);
+    });
+    item.addEventListener('mouseenter', () => {
+      resumeSelectedIdx = i;
+      list.querySelectorAll('.resume-item').forEach((el, j) => el.classList.toggle('selected', j === i));
+    });
+
+    list.appendChild(item);
+  });
+}
+
+function filterResumeSessions(query) {
+  const list = document.getElementById('resume-list');
+  if (!list) return;
+  const q = query.toLowerCase().trim();
+  const items = list.querySelectorAll('.resume-item');
+  let firstVisible = -1;
+  items.forEach((el, i) => {
+    const match = !q || (el.dataset.searchText || '').includes(q);
+    el.classList.toggle('hidden', !match);
+    if (match && firstVisible < 0) firstVisible = i;
+  });
+  resumeSelectedIdx = firstVisible >= 0 ? firstVisible : -1;
+  highlightResumeItem();
+}
+
+function closeResumePicker() {
+  const overlay = document.getElementById('resume-overlay');
+  if (overlay) {
+    if (overlay._keyHandler) document.removeEventListener('keydown', overlay._keyHandler);
+    overlay.remove();
+  }
+  resumeData = [];
+  resumeSelectedIdx = -1;
+}
+
+async function doResumeSession(sessionId, slug) {
+  const id = slug || 'resumed-' + sessionId.slice(0, 8);
+  try {
+    await fetch(location.origin + '/api/sessions', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, resumeId: sessionId }),
+    });
+    logConsole('session', 'Resuming: ' + id + ' (' + sessionId.slice(0, 8) + ')');
+  } catch {
+    logConsole('error', 'Failed to resume session');
+  }
+}
+
+// ── Divider drag handling ──────────────────────────────────
+document.addEventListener('mousemove', (e) => {
+  if (!isDraggingDivider || !dividerSplitNode || dividerSplitNode.type !== 'split') return;
+
+  const dir = dividerDirection;
+  const el = dividerSplitNode.element;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+
+  const currentPos = dir === 'horizontal' ? e.clientX : e.clientY;
+  const containerSize = dir === 'horizontal' ? rect.width : rect.height;
+  const containerStart = dir === 'horizontal' ? rect.left : rect.top;
+
+  let newRatio = (currentPos - containerStart) / containerSize;
+  newRatio = Math.max(0.1, Math.min(0.9, newRatio));
+
+  const firstChild = dividerSplitNode.children[0].element;
+  const secondChild = dividerSplitNode.children[1].element;
+  firstChild.style.flexBasis = (newRatio * 100) + '%';
+  secondChild.style.flexBasis = ((1 - newRatio) * 100) + '%';
+
+  refitAll();
+});
+
+document.addEventListener('mouseup', () => {
+  if (isDraggingDivider) {
+    isDraggingDivider = false;
+    dividerSplitNode = null;
+    dividerDirection = null;
+    document.body.classList.remove('resizing-split', 'resizing-split-v');
+    refitAll();
+    saveLayout();
+  }
+});
+
+// ── Resize handling ────────────────────────────────────────
+window.addEventListener('resize', () => {
+  requestAnimationFrame(refitAll);
+});
+
+// ── Service Worker Registration ────────────────────────────
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+// ── IndexedDB — Terminal Scrollback Storage ───────────────
+const IDB_NAME = 'claudio-scrollback';
+const IDB_STORE = 'sessions';
+let idb = null;
+
+function openIDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE, { keyPath: 'sessionId' });
+      }
+    };
+    req.onsuccess = () => { idb = req.result; resolve(idb); };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function saveScrollback(sessionId, data) {
+  if (!idb) return;
+  try {
+    const tx = idb.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    // Keep last 100KB per session
+    const trimmed = data.length > 102400 ? data.slice(-102400) : data;
+    store.put({ sessionId, data: trimmed, ts: Date.now() });
+  } catch {}
+}
+
+function loadScrollback(sessionId) {
+  if (!idb) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(sessionId);
+      req.onsuccess = () => resolve(req.result ? req.result.data : null);
+      req.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+
+// Periodically save scrollback for active panes (every 30s)
+setInterval(() => {
+  for (const [, p] of panes) {
+    if (p.type === 'terminal' && p.sessionId && p.term) {
+      // Serialize the terminal buffer content
+      const buf = p.term.buffer.active;
+      let lines = [];
+      for (let i = 0; i < buf.length; i++) {
+        const line = buf.getLine(i);
+        if (line) lines.push(line.translateToString(true));
+      }
+      const content = lines.join('\n');
+      if (content.trim()) saveScrollback(p.sessionId, content);
+    }
+  }
+}, 30000);
+
+// Clean old scrollback entries (older than 7 days)
+function cleanOldScrollback() {
+  if (!idb) return;
+  const cutoff = Date.now() - 7 * 86400000;
+  try {
+    const tx = idb.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      if (cursor.value.ts < cutoff) cursor.delete();
+      cursor.continue();
+    };
+  } catch {}
+}
+
+// ── Init ───────────────────────────────────────────────────
+openIDB().then(() => cleanOldScrollback()).catch(() => {});
+
+TOKEN = getTokenFromHash() || localStorage.getItem('claudio-token') || '';
+if (TOKEN) {
+  connect();
+} else {
+  document.getElementById('password-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitPassword();
+  });
+}
+</script>
+</body>
+</html>

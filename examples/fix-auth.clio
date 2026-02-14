@@ -1,0 +1,14 @@
+# fix-auth.clio — targeted fix with model escalation
+name: "Fix Auth Bug"
+steps:
+  - mode: bypass
+  - model: opus
+    thinking: 3
+  - prompt: |
+      Read src/auth.ts and fix the session expiry bug.
+      Run the tests after fixing.
+  - wait: idle
+    timeout: 300
+  - ralph: true
+    task: "Clean up TODO comments in modified files"
+    max_iterations: 10

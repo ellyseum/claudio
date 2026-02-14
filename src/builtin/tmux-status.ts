@@ -19,6 +19,7 @@ function render(): void {
   } | undefined;
 
   const resumeId = ctx.bus.get("session.resumeId") as string | undefined;
+  const sessionCompact = entries.get("status.session") as string | undefined;
 
   const info: StatusInfo = {
     ralphActive: ralphStatus?.active ?? false,
@@ -26,6 +27,7 @@ function render(): void {
     maxIterations: ralphStatus?.maxIterations ?? 50,
     profile: ctx.profile,
     resumeId,
+    session: sessionCompact,
   };
 
   writeStatusOverlay(info);
