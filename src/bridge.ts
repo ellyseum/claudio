@@ -8,6 +8,8 @@ export interface HookRequest {
   tool?: string;
   /** Raw hook input from Claude (JSON string from $CLAUDE_HOOK_INPUT) */
   input?: string;
+  /** Session ID of the Claude instance that fired this hook */
+  sessionId?: string;
 }
 
 export interface HookResponse {
@@ -68,6 +70,7 @@ const [,, event = "unknown", tool = ""] = process.argv;
 const url = process.env.CLAUDIO_HOOK_URL;
 const token = process.env.CLAUDIO_HOOK_TOKEN || "";
 const input = process.env.CLAUDE_HOOK_INPUT || "";
+const sessionId = process.env.CLAUDIO_SESSION_ID || "";
 
 // No URL means claudio isn't driving — allow silently
 if (!url) process.exit(0);
@@ -82,7 +85,7 @@ if (!url) process.exit(0);
           "Authorization": "Bearer " + token,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ event, tool, input }),
+        body: JSON.stringify({ event, tool, input, sessionId }),
         signal: AbortSignal.timeout(5000),
       },
     );

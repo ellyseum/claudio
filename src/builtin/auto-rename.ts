@@ -13,7 +13,7 @@
  * directly resume by name without relying on Claude's picker.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
@@ -112,7 +112,10 @@ function doRename(session: Session, name: string, pluginCtx: PluginContext): voi
   pendingRenames.delete(session.id);
 
   // Send the /rename command to Claude Code's PTY
-  session.pty.write(`/rename ${name}\n`);
+  // Split write + enter with 500ms delay — Claude's PTY needs the pause
+  // to register the text before the enter key (same pattern as ralph/auto-continue).
+  session.pty.write(`/rename ${name}`);
+  setTimeout(() => session.pty.write("\r"), 500);
 
   // Track session→name mapping for resumeId capture
   sessionToName.set(session.id, name);
@@ -132,20 +135,30 @@ function doRename(session: Session, name: string, pluginCtx: PluginContext): voi
     updatedAt: new Date().toISOString(),
   };
   saveSessionMap(map);
+
+  // Start polling for the conversation JSONL file to capture the UUID.
+  // This handles fresh sessions where "Resuming..." is never printed.
+  captureConversationId(session, name, pluginCtx);
 }
 
-/** Wire session state watching — rename when first mode line arrives */
+/** Check if a session is idle (has mode line but no active tool/response) */
+function isSessionIdle(sessionId: string, pluginCtx: PluginContext): boolean {
+  const state = pluginCtx.bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
+  if (!state?.mode) return false;
+  // activity = current tool/response in progress, blocking = waiting for user input
+  return !state.activity && !state.blocking;
+}
+
+/** Wire session state watching — rename when Claude is truly idle */
 function watchForReady(session: Session, name: string, pluginCtx: PluginContext): void {
   pendingRenames.set(session.id, name);
 
-  // Listen for session-parser publishing state (means Claude is initialized)
-  const busKey = `sessions.${session.id}.state`;
+  // Listen for session-parser publishing state
   const checkReady = () => {
-    const state = pluginCtx.bus.get(busKey) as Record<string, unknown> | undefined;
-    if (!state) return;
+    if (!pendingRenames.has(session.id)) return;
 
-    // Mode line detected = Claude is idle and accepting input
-    if (state.mode) {
+    // Only rename when Claude is truly idle — mode present, no activity, not blocking
+    if (isSessionIdle(session.id, pluginCtx)) {
       pluginCtx.bus.off("session", checkReady);
       // Small delay to ensure Claude is fully ready for input
       setTimeout(() => {
@@ -158,12 +171,106 @@ function watchForReady(session: Session, name: string, pluginCtx: PluginContext)
 
   pluginCtx.bus.on("session", checkReady);
 
-  // Safety timeout — if session-parser doesn't fire within 15s, try anyway
+  // Safety timeout — if Claude never goes idle within 30s, queue it instead
+  // (bumped from 15s to allow for auto-continue to finish a turn)
   setTimeout(() => {
     if (pendingRenames.has(session.id)) {
-      doRename(session, name, pluginCtx);
+      // Don't force-rename while busy — queue for next idle
+      if (!isSessionIdle(session.id, pluginCtx)) {
+        queueForNextIdle(session, name, pluginCtx);
+      } else {
+        doRename(session, name, pluginCtx);
+      }
     }
-  }, 15000);
+  }, 30000);
+}
+
+/** Queue the rename to fire on next idle transition */
+function queueForNextIdle(session: Session, name: string, pluginCtx: PluginContext): void {
+  const onIdle = () => {
+    if (!pendingRenames.has(session.id)) {
+      pluginCtx.bus.off("session", onIdle);
+      return;
+    }
+    if (isSessionIdle(session.id, pluginCtx)) {
+      pluginCtx.bus.off("session", onIdle);
+      setTimeout(() => {
+        if (pendingRenames.has(session.id)) {
+          doRename(session, name, pluginCtx);
+        }
+      }, 500);
+    }
+  };
+  pluginCtx.bus.on("session", onIdle);
+}
+
+/**
+ * Discover the conversation ID by finding the most recently modified .jsonl
+ * in Claude's project-specific directory. Claude stores conversations as
+ * `~/.claude/projects/<slug>/<uuid>.jsonl` — the filename IS the resume ID.
+ */
+function discoverConversationId(cwd: string): string | null {
+  // Claude's project slug is the CWD with / replaced by -
+  const slug = cwd.replace(/^\//, "").replace(/\//g, "-");
+  const dir = path.join(os.homedir(), ".claude", "projects", slug);
+
+  try {
+    const files = readdirSync(dir)
+      .filter(f => f.endsWith(".jsonl") && !f.startsWith("."))
+      .map(f => {
+        try {
+          const st = statSync(path.join(dir, f));
+          return { name: f, mtime: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((f): f is { name: string; mtime: number } => f !== null)
+      .sort((a, b) => b.mtime - a.mtime);
+
+    if (files.length > 0) {
+      return files[0].name.replace(/\.jsonl$/, "");
+    }
+  } catch {
+    // Directory might not exist yet
+  }
+  return null;
+}
+
+/**
+ * After a rename, poll for the conversation's JSONL file to appear and
+ * capture the conversation UUID as resumeId. This handles fresh sessions
+ * where "Resuming..." is never printed (so capture-resume-id doesn't fire).
+ */
+function captureConversationId(session: Session, name: string, pluginCtx: PluginContext): void {
+  const cwd = session.cwd;
+  let attempts = 0;
+  const maxAttempts = 20; // 10 seconds
+
+  const poll = setInterval(() => {
+    attempts++;
+    if (attempts > maxAttempts) {
+      clearInterval(poll);
+      return;
+    }
+
+    const conversationId = discoverConversationId(cwd);
+    if (!conversationId) return;
+
+    clearInterval(poll);
+
+    // Update session map with the discovered ID
+    const map = loadSessionMap();
+    if (map[name] && !map[name].resumeId) {
+      map[name].resumeId = conversationId;
+      map[name].updatedAt = new Date().toISOString();
+      saveSessionMap(map);
+    }
+
+    // Also set on bus so hot-reload can pick it up immediately
+    pluginCtx.bus.set("session.resumeId", conversationId);
+    pluginCtx.bus.emit("status");
+  }, 500);
 }
 
 /** Watch the bus for resumeId capture and persist it to the session map */
@@ -235,14 +342,16 @@ const plugin: ClaudioPlugin = {
       // Wire existing sessions (none should exist at init, but be safe)
       for (const [, session] of manager.sessions) {
         if (!isResumeSession(session) && !renamedSessions.has(session.id)) {
-          const name = `${prefix}-${pluginCtx.profile}`;
+          const name = `${prefix}-${session.id}`;
           watchForReady(session, name, pluginCtx);
         } else if (isResumeSession(session)) {
           // On resume, re-establish the session→name mapping from the session map
           // so resumeId updates get persisted correctly
-          const existing = getByProfile(session.profile);
-          if (existing) {
-            sessionToName.set(session.id, existing.name);
+          const convName = `${prefix}-${session.id}`;
+          const map = loadSessionMap();
+          if (map[convName]) {
+            sessionToName.set(session.id, convName);
+            pluginCtx.bus.set(`sessions.${session.id}.conversationName`, convName);
           }
         }
       }
@@ -251,13 +360,15 @@ const plugin: ClaudioPlugin = {
       manager.on("session-created", (session: Session) => {
         if (isResumeSession(session)) {
           // On resume, re-establish mapping
-          const existing = getByProfile(session.profile);
-          if (existing) {
-            sessionToName.set(session.id, existing.name);
+          const convName = `${prefix}-${session.id}`;
+          const map = loadSessionMap();
+          if (map[convName]) {
+            sessionToName.set(session.id, convName);
+            pluginCtx.bus.set(`sessions.${session.id}.conversationName`, convName);
           }
           return;
         }
-        const name = `${prefix}-${pluginCtx.profile}`;
+        const name = `${prefix}-${session.id}`;
         watchForReady(session, name, pluginCtx);
       });
 

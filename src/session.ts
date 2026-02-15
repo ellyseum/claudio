@@ -119,6 +119,7 @@ export class SessionManager extends EventEmitter {
       ...this.sharedEnv,
       ...(hookUrl ? { CLAUDIO_HOOK_URL: hookUrl } : {}),
       ...(hookToken ? { CLAUDIO_HOOK_TOKEN: hookToken } : {}),
+      CLAUDIO_SESSION_ID: id,
     };
 
     const args = [

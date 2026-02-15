@@ -400,6 +400,83 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // Voice call TwiML — public (Twilio webhook, no auth)
+  if (pathname === "/api/voice/twiml" && req.method === "POST") {
+    cors(res);
+    const handler = ctx?.bus.get("voice.twimlHandler") as (() => string | null) | null;
+    const twiml = handler?.();
+    if (twiml) {
+      res.writeHead(200, { "Content-Type": "application/xml", "X-Content-Type-Options": "nosniff" });
+      res.end(twiml);
+    } else {
+      json(res, 503, { error: "Voice call plugin not active" });
+    }
+    return;
+  }
+
+  // Voice call status — public (Twilio callback, no auth)
+  if (pathname === "/api/voice/status" && req.method === "POST") {
+    cors(res);
+    try {
+      const raw = await readBody(req);
+      const body = Object.fromEntries(new URLSearchParams(raw));
+      const handler = ctx?.bus.get("voice.statusHandler") as ((body: Record<string, unknown>) => void) | null;
+      handler?.(body);
+    } catch { /* ignore parse errors */ }
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  // Voice call initiate — requires auth (called by MCP tool)
+  if (pathname === "/api/voice/call" && req.method === "POST") {
+    if (!checkToken(req)) { json(res, 401, { error: "Unauthorized" }); return; }
+    cors(res);
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw);
+      if (!ctx) { json(res, 503, { error: "Not initialized" }); return; }
+      ctx.bus.emit("voice.call.request", {
+        to: typeof body.to === "string" ? body.to : undefined,
+        message: typeof body.message === "string" ? body.message : undefined,
+        fromSession: typeof body.session === "string" ? body.session : undefined,
+      });
+      json(res, 200, { ok: true, message: "Call initiated" });
+    } catch (err: unknown) {
+      json(res, 500, { error: err instanceof Error ? err.message : "Internal error" });
+    }
+    return;
+  }
+
+  // Voice call speak — requires auth (called by MCP speak tool)
+  if (pathname === "/api/voice/speak" && req.method === "POST") {
+    if (!checkToken(req)) { json(res, 401, { error: "Unauthorized" }); return; }
+    cors(res);
+    try {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw);
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      if (!text) { json(res, 400, { error: "text is required" }); return; }
+      if (!ctx) { json(res, 503, { error: "Not initialized" }); return; }
+      const handler = ctx.bus.get("voice.speakHandler") as ((text: string) => Promise<void>) | null;
+      if (!handler) { json(res, 400, { error: "No active voice call" }); return; }
+      await handler(text);
+      json(res, 200, { ok: true });
+    } catch (err: unknown) {
+      json(res, 500, { error: err instanceof Error ? err.message : "Internal server error" });
+    }
+    return;
+  }
+
+  // Voice call active info — requires auth
+  if (pathname === "/api/voice/active" && req.method === "GET") {
+    if (!checkToken(req)) { json(res, 401, { error: "Unauthorized" }); return; }
+    cors(res);
+    const handler = ctx?.bus.get("voice.activeHandler") as (() => Record<string, unknown> | null) | null;
+    const info = handler?.();
+    json(res, 200, info ?? { active: false });
+    return;
+  }
+
   // POST /api/hooks/:event — hook endpoint for bridge.js
   const hookMatch = pathname.match(/^\/api\/hooks\/([^/]+)$/);
   if (hookMatch && req.method === "POST") {
@@ -415,6 +492,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         event,
         tool: typeof body.tool === "string" ? body.tool : undefined,
         input: typeof body.input === "string" ? body.input : undefined,
+        sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
       };
       const resp = await router.handleHook(event, hookReq);
       json(res, 200, resp);
@@ -643,10 +721,40 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, pathname: st
       return;
     }
 
-    // DELETE /api/sessions/:id
+    // DELETE /api/sessions/:id — kill, wait for exit, then remove from session list
     if (!sub && req.method === "DELETE") {
+      const session = manager.sessions.get(id);
+      if (!session) { json(res, 404, { error: "Session not found" }); return; }
+
+      if (session.exitCode !== undefined) {
+        // Already exited — just remove
+        manager.remove(id);
+        json(res, 200, { ok: true, removed: true });
+        return;
+      }
+
       manager.kill(id);
-      json(res, 200, { ok: true });
+
+      // Wait for exit (5s timeout), then remove
+      const mgr = manager!;
+      const exitPromise = new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          mgr.off("session-exit", onExit);
+          resolve();
+        }, 5000);
+        const onExit = ({ id: exitId }: { id: string }) => {
+          if (exitId === id) {
+            clearTimeout(timer);
+            mgr.off("session-exit", onExit);
+            resolve();
+          }
+        };
+        mgr.on("session-exit", onExit);
+      });
+      await exitPromise;
+
+      try { manager.remove(id); } catch { /* still running somehow */ }
+      json(res, 200, { ok: true, removed: true });
       return;
     }
 
@@ -840,16 +948,6 @@ async function handleChat(
     return;
   }
 
-  const executor = ctx.bus.get("recipe.executor") as RecipeExecutor | undefined;
-  if (!executor) {
-    json(res, 503, { error: "Recipe engine not available" });
-    return;
-  }
-  if (executor.isRunning) {
-    json(res, 409, { error: "A recipe is already running" });
-    return;
-  }
-
   let body: Record<string, unknown> = {};
   try {
     const raw = await readBody(req);
@@ -859,69 +957,118 @@ async function handleChat(
     return;
   }
 
-  const prompt = body.prompt as string;
-  if (typeof prompt !== "string" || !prompt.trim()) {
+  // Determine if this is a cross-session message (has explicit "from" that differs from target).
+  // Cross-session messages always go direct-to-PTY, bypassing the recipe executor.
+  // The executor path (with preconditions/patterns) is only for web UI user input.
+  const fromSession = typeof body.from === "string" && body.from ? body.from : null;
+  const isCrossSession = fromSession !== null && fromSession !== sessionId;
+  const isActiveSession = manager.activeId === sessionId;
+  const executor = ctx.bus.get("recipe.executor") as RecipeExecutor | undefined;
+
+  // Only enforce recipe check for non-cross-session messages to the active session
+  if (isActiveSession && !isCrossSession) {
+    if (!executor) {
+      json(res, 503, { error: "Recipe engine not available" });
+      return;
+    }
+    if (executor.isRunning) {
+      json(res, 409, { error: "A recipe is already running" });
+      return;
+    }
+  }
+
+  const rawPrompt = body.prompt as string;
+  if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
     json(res, 400, { error: "prompt required" });
     return;
   }
 
+  // Wrap cross-session messages in <claudio-message> tags so the receiving
+  // Claude knows this is a peer message, not user input or prompt injection.
+  const prompt = isCrossSession
+    ? `<claudio-message from="${fromSession}">\n${rawPrompt}\n</claudio-message>`
+    : rawPrompt;
+
+  // Fire-and-forget by default. Set wait=true for synchronous response.
+  const wantResponse = body.wait === true;
   const timeoutMs = typeof body.timeout === "number"
     ? Math.min(Math.max(body.timeout * 1000, 5000), 600000)
     : 120000;
 
   const bus = ctx.bus;
-  // Use per-session state (works for ANY session, not just the "active" one)
-  const perSessionState = bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
-  const oldMessage = (perSessionState?.lastMessage as string) ?? "";
-  const eventName = `sessions.${sessionId}.message`;
 
-  // Set up response listener BEFORE submitting (catches fast responses).
-  // Ignores the stale message that may be finalized when the spinner starts.
-  // eslint-disable-next-line prefer-const
+  // Set up response listener BEFORE submitting (only if waiting for response)
+  let responsePromise: Promise<string> | null = null;
   let abortListener: () => void = () => {};
 
-  const responsePromise = new Promise<string>((resolve, reject) => {
-    const onMessage = (data?: unknown) => {
-      const message = typeof data === "string" ? data : "";
-      if (!message || message === oldMessage) return; // Stale finalization, skip
-      clearTimeout(timer);
-      bus.off(eventName, onMessage);
-      // Let trailing output settle (result line, prompt redraw)
-      setTimeout(() => resolve(message), 800);
-    };
+  if (wantResponse) {
+    const perSessionState = bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
+    const oldMessage = (perSessionState?.lastMessage as string) ?? "";
+    const eventName = `sessions.${sessionId}.message`;
 
-    const timer = setTimeout(() => {
-      bus.off(eventName, onMessage);
-      // Fallback: check if lastMessage changed while we weren't listening
-      const state = bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
-      const current = (state?.lastMessage as string) ?? "";
-      if (current && current !== oldMessage) {
-        resolve(current);
-      } else {
-        reject(new Error("Timeout waiting for response"));
-      }
-    }, timeoutMs);
+    responsePromise = new Promise<string>((resolve, reject) => {
+      const onMessage = (data?: unknown) => {
+        const message = typeof data === "string" ? data : "";
+        if (!message || message === oldMessage) return;
+        clearTimeout(timer);
+        bus.off(eventName, onMessage);
+        setTimeout(() => resolve(message), 800);
+      };
 
-    abortListener = () => {
-      clearTimeout(timer);
-      bus.off(eventName, onMessage);
-    };
+      const timer = setTimeout(() => {
+        bus.off(eventName, onMessage);
+        const state = bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
+        const current = (state?.lastMessage as string) ?? "";
+        if (current && current !== oldMessage) {
+          resolve(current);
+        } else {
+          reject(new Error(`Timeout after ${Math.round(timeoutMs / 1000)}s waiting for response`));
+        }
+      }, timeoutMs);
 
-    bus.on(eventName, onMessage);
-  });
+      abortListener = () => {
+        clearTimeout(timer);
+        bus.off(eventName, onMessage);
+      };
 
+      bus.on(eventName, onMessage);
+    });
+  }
+
+  // Deliver the message
+  // Cross-session messages always go direct-to-PTY (bypasses recipe executor).
+  // Only web UI user input to the active session uses the executor.
   try {
-    // Submit the prompt (types text, sends Enter, waits for spinner)
-    const submitResult = await executor.run(submitPrompt(prompt));
-    if (!submitResult.ok) {
-      abortListener();
-      json(res, 500, { error: submitResult.error ?? "Failed to submit prompt" });
+    if (isActiveSession && !isCrossSession && executor) {
+      const submitResult = await executor.run(submitPrompt(prompt));
+      if (!submitResult.ok) {
+        abortListener();
+        json(res, 500, { error: submitResult.error ?? "Failed to submit prompt" });
+        return;
+      }
+    } else {
+      const pty = session.pty;
+      if (!pty) {
+        abortListener();
+        json(res, 500, { error: "Session has no PTY" });
+        return;
+      }
+      pty.write("\x15"); // Ctrl+U — clear input line
+      await new Promise(r => setTimeout(r, 100));
+      pty.write(prompt);
+      await new Promise(r => setTimeout(r, 200));
+      pty.write("\r"); // Enter
+    }
+
+    // Fire-and-forget: return immediately after delivery
+    if (!wantResponse || !responsePromise) {
+      json(res, 200, { delivered: true, session: sessionId });
       return;
     }
 
-    // Wait for Claude's response
+    // Synchronous mode: wait for Claude's response
     const response = await responsePromise;
-    json(res, 200, { response });
+    json(res, 200, { delivered: true, response });
   } catch (err: unknown) {
     abortListener();
     const isTimeout = err instanceof Error && err.message.includes("Timeout");
@@ -1212,14 +1359,15 @@ const plugin: ClaudioPlugin = {
     wssClaudio = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
-      if (!checkToken(req)) {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const pathname = url.pathname;
+
+      // /ws/media-stream is called by Twilio — cannot send auth headers
+      if (pathname !== "/ws/media-stream" && !checkToken(req)) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
-
-      const url = new URL(req.url ?? "/", "http://localhost");
-      const pathname = url.pathname;
 
       if (pathname.startsWith("/ws/terminal/")) {
         wssTerminal!.handleUpgrade(req, socket, head, (ws) => handleTerminalUpgrade(ws, req));
@@ -1227,6 +1375,16 @@ const plugin: ClaudioPlugin = {
         wssEvents!.handleUpgrade(req, socket, head, (ws) => handleEventsUpgrade(ws));
       } else if (pathname === "/ws/claudio") {
         wssClaudio!.handleUpgrade(req, socket, head, (ws) => handleClaudioUpgrade(ws));
+      } else if (pathname === "/ws/media-stream") {
+        // Voice call media stream — delegate to voice-call plugin
+        const handler = ctx?.bus.get("voice.wsHandler") as ((ws: WebSocket) => void) | null;
+        if (handler) {
+          const wssMedia = new WebSocketServer({ noServer: true });
+          wssMedia.handleUpgrade(req, socket, head, (ws) => handler(ws));
+        } else {
+          socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+          socket.destroy();
+        }
       } else {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();

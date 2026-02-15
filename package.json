@@ -1,5 +1,5 @@
 {
-  "name": "claudio",
+  "name": "@ellyseum/claudio",
   "version": "0.1.0",
   "description": "PTY wrapper that adds custom hooks and I/O interception to Claude Code.",
   "type": "module",
@@ -41,6 +41,8 @@
     "ws": "^8.19.0"
   },
   "optionalDependencies": {
+    "@google-cloud/speech": "^7.0.0",
+    "@google-cloud/text-to-speech": "^6.0.0",
     "discord.js": "^14.18.0",
     "fuse-native": "^4.0.0"
   },

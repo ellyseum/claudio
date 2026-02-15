@@ -3,7 +3,7 @@ import { createEventBus, type EventBus } from "../event-bus.js";
 import type { Session, SessionManager } from "../session.js";
 import type { PluginContext } from "../plugin-api.js";
 import { EventEmitter } from "node:events";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -16,12 +16,16 @@ vi.mock("node:fs", async () => {
     readFileSync: vi.fn(() => "{}"),
     writeFileSync: vi.fn(),
     mkdirSync: vi.fn(),
+    readdirSync: vi.fn(() => []),
+    statSync: vi.fn(() => ({ mtimeMs: Date.now() })),
   };
 });
 
 const mockExistsSync = existsSync as ReturnType<typeof vi.fn>;
 const mockReadFileSync = readFileSync as ReturnType<typeof vi.fn>;
 const mockWriteFileSync = writeFileSync as ReturnType<typeof vi.fn>;
+const _mockReaddirSync = readdirSync as ReturnType<typeof vi.fn>;
+const _mockStatSync = statSync as ReturnType<typeof vi.fn>;
 
 // Helper: create a mock session with controllable PTY
 function mockSession(id: string, args: string[] = [], sessionProfile = "test"): Session {
@@ -69,7 +73,7 @@ describe("auto-rename plugin", () => {
     } as any;
   });
 
-  it("sends /rename on fresh session after mode line detected", async () => {
+  it("sends /rename on fresh session after mode line detected and idle", async () => {
     const plugin = (await import("./auto-rename.js")).default;
 
     const session = mockSession("main");
@@ -81,15 +85,46 @@ describe("auto-rename plugin", () => {
     // Simulate session creation
     manager.emit("session-created", session);
 
-    // Simulate session-parser detecting mode line
-    bus.set("sessions.main.state", { mode: "default" });
+    // Simulate session-parser detecting mode line with no activity (idle)
+    bus.set("sessions.main.state", { mode: "default", activity: null, blocking: false });
     bus.emit("session");
 
-    // Wait for the 500ms delay
-    await new Promise(r => setTimeout(r, 600));
+    // Wait for the 500ms rename delay + 500ms enter delay
+    await new Promise(r => setTimeout(r, 1100));
 
-    expect(session.pty.write).toHaveBeenCalledWith("/rename claudio-dev\n");
-    expect(bus.get("sessions.main.conversationName")).toBe("claudio-dev");
+    expect(session.pty.write).toHaveBeenCalledWith("/rename claudio-main");
+    expect(session.pty.write).toHaveBeenCalledWith("\r");
+    expect(bus.get("sessions.main.conversationName")).toBe("claudio-main");
+
+    await plugin.destroy!();
+  });
+
+  it("does NOT rename while Claude is busy (activity present)", async () => {
+    const plugin = (await import("./auto-rename.js")).default;
+
+    const session = mockSession("main");
+    const manager = mockManager([session]);
+    bus.set("sessions.manager", manager);
+
+    await plugin.init!({ ...pluginCtx, flags: {} });
+
+    manager.emit("session-created", session);
+
+    // Mode line present but Claude is actively working
+    bus.set("sessions.main.state", { mode: "default", activity: "Reading file" });
+    bus.emit("session");
+
+    await new Promise(r => setTimeout(r, 1100));
+
+    // Should NOT have renamed — Claude is busy
+    expect(session.pty.write).not.toHaveBeenCalled();
+
+    // Now go idle — should rename
+    bus.set("sessions.main.state", { mode: "default", activity: null });
+    bus.emit("session");
+    await new Promise(r => setTimeout(r, 1100));
+
+    expect(session.pty.write).toHaveBeenCalledWith("/rename claudio-main");
 
     await plugin.destroy!();
   });
@@ -106,7 +141,7 @@ describe("auto-rename plugin", () => {
     manager.emit("session-created", session);
 
     // Even after mode line, no rename should happen
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
     await new Promise(r => setTimeout(r, 600));
 
@@ -125,7 +160,7 @@ describe("auto-rename plugin", () => {
     await plugin.init!({ ...pluginCtx, flags: {} });
 
     manager.emit("session-created", session);
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
     await new Promise(r => setTimeout(r, 600));
 
@@ -144,7 +179,7 @@ describe("auto-rename plugin", () => {
     await plugin.init!({ ...pluginCtx, flags: { "--claudio-no-rename": true } });
 
     manager.emit("session-created", session);
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
     await new Promise(r => setTimeout(r, 600));
 
@@ -163,11 +198,12 @@ describe("auto-rename plugin", () => {
     await plugin.init!({ ...pluginCtx, flags: { "--claudio-rename-prefix": "honeybee" } });
 
     manager.emit("session-created", session);
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
-    await new Promise(r => setTimeout(r, 600));
+    await new Promise(r => setTimeout(r, 1100));
 
-    expect(session.pty.write).toHaveBeenCalledWith("/rename honeybee-dev\n");
+    expect(session.pty.write).toHaveBeenCalledWith("/rename honeybee-main");
+    expect(session.pty.write).toHaveBeenCalledWith("\r");
 
     await plugin.destroy!();
   });
@@ -182,16 +218,17 @@ describe("auto-rename plugin", () => {
     await plugin.init!({ ...pluginCtx, flags: {} });
 
     manager.emit("session-created", session);
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
     await new Promise(r => setTimeout(r, 600));
 
     // Emit again — should not trigger a second rename
-    bus.set("sessions.main.state", { mode: "bypass" });
+    bus.set("sessions.main.state", { mode: "bypass", activity: null });
     bus.emit("session");
-    await new Promise(r => setTimeout(r, 600));
+    await new Promise(r => setTimeout(r, 1100));
 
-    expect(session.pty.write).toHaveBeenCalledTimes(1);
+    // 2 calls: "/rename claudio-main" + "\r" — no additional calls from second emit
+    expect(session.pty.write).toHaveBeenCalledTimes(2);
 
     await plugin.destroy!();
   });
@@ -211,7 +248,7 @@ describe("auto-rename plugin", () => {
     manager.emit("session-exit", { id: "main" });
 
     // Now mode line arrives — should NOT rename (session already exited)
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
     await new Promise(r => setTimeout(r, 600));
 
@@ -230,9 +267,9 @@ describe("auto-rename plugin", () => {
     await plugin.init!({ ...pluginCtx, flags: {} });
 
     manager.emit("session-created", session);
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
-    await new Promise(r => setTimeout(r, 600));
+    await new Promise(r => setTimeout(r, 1100));
 
     // Should have written session map
     expect(mockWriteFileSync).toHaveBeenCalled();
@@ -240,10 +277,10 @@ describe("auto-rename plugin", () => {
     expect(filePath).toContain("session-map.json");
 
     const map = JSON.parse(content as string);
-    expect(map["claudio-dev"]).toBeDefined();
-    expect(map["claudio-dev"].profile).toBe("test");
-    expect(map["claudio-dev"].resumeId).toBeNull();
-    expect(map["claudio-dev"].updatedAt).toBeDefined();
+    expect(map["claudio-main"]).toBeDefined();
+    expect(map["claudio-main"].profile).toBe("test");
+    expect(map["claudio-main"].resumeId).toBeNull();
+    expect(map["claudio-main"].updatedAt).toBeDefined();
 
     await plugin.destroy!();
   });
@@ -267,7 +304,7 @@ describe("auto-rename plugin", () => {
     manager.emit("session-created", session);
 
     // Should NOT rename (it's a resume)
-    bus.set("sessions.main.state", { mode: "default" });
+    bus.set("sessions.main.state", { mode: "default", activity: null });
     bus.emit("session");
     await new Promise(r => setTimeout(r, 600));
 

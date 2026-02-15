@@ -41,21 +41,37 @@ export const console = {
   debug(message: string): void {
     if (!options.verbose) return;
     const formatted = formatMessage("debug", message);
-    showToast({ message: colorize("debug", formatted), durationMs: 2000 });
+    if (process.stdout.isTTY) {
+      showToast({ message: colorize("debug", formatted), durationMs: 2000 });
+    } else {
+      process.stderr.write(formatted + "\n");
+    }
   },
 
   info(message: string): void {
     const formatted = formatMessage("info", message);
-    showToast({ message: colorize("info", formatted), durationMs: 2000 });
+    if (process.stdout.isTTY) {
+      showToast({ message: colorize("info", formatted), durationMs: 2000 });
+    } else {
+      process.stderr.write(formatted + "\n");
+    }
   },
 
   warn(message: string): void {
     const formatted = formatMessage("warn", message);
-    showToast({ message: colorize("warn", formatted), durationMs: 3000 });
+    if (process.stdout.isTTY) {
+      showToast({ message: colorize("warn", formatted), durationMs: 3000 });
+    } else {
+      process.stderr.write(formatted + "\n");
+    }
   },
 
   error(message: string): void {
     const formatted = formatMessage("error", message);
-    showToast({ message: colorize("error", formatted), durationMs: 4000 });
+    if (process.stdout.isTTY) {
+      showToast({ message: colorize("error", formatted), durationMs: 4000 });
+    } else {
+      process.stderr.write(formatted + "\n");
+    }
   },
 };

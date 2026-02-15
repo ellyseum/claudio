@@ -1,6 +1,8 @@
+// v3: session cleanup + multi-session resume fix
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { stripAnsi } from "./ansi.js";
 import { HookEngine } from "./hooks.js";
 import { loadConfig } from "./config.js";
 import { assembleMemory } from "./identity.js";
@@ -127,6 +129,11 @@ async function main() {
       }
     }
     else { remaining.push(a); }
+  }
+
+  // Force no-session when running as daemon (env set by daemon.ts fork)
+  if (process.env.CLAUDIO_DAEMON === "1") {
+    noSession = true;
   }
 
   if (debug) claudioConsole.debug("Debug mode enabled");
@@ -258,7 +265,9 @@ async function main() {
     name: "capture-resume-id",
     pattern: /Resuming (?:session|conversation)[:\s]+(\S+)/i,
     handler: async (match) => {
-      bus.set("session.resumeId", match[1]);
+      // Strip ANSI escape codes that can leak from PTY output into the captured ID
+      const resumeId = stripAnsi(match[1]).trim();
+      bus.set("session.resumeId", resumeId);
       bus.emit("status");
     },
   });
@@ -272,9 +281,12 @@ async function main() {
 
   // Core hook handler — tells each Claude session who/where it is
   // This context is injected as a system-reminder at session start.
-  hookRouter.on("SessionStart", async () => {
+  hookRouter.on("SessionStart", async (req) => {
     const mgr = bus.get("sessions.manager") as SessionManager | undefined;
     const webUrl = bus.get("web.url") as string | undefined;
+    // Use the session ID from the hook request (baked into env by session.ts)
+    // Falls back to active session ID if not available (backwards compat)
+    const sessionId = req.sessionId || mgr?.activeId || "unknown";
 
     const lines: string[] = [
       `Hola, soy Claudio. You are running inside a Claudio PTY wrapper.`,
@@ -284,7 +296,9 @@ async function main() {
     if (mgr) {
       const sessionList = mgr.list();
       const liveCount = sessionList.filter(s => !s.exited).length;
-      lines.push(`Session: "${mgr.activeId}" (${liveCount} active, ${sessionList.length} total)`);
+      lines.push(`Session: "${sessionId}" (${liveCount} active, ${sessionList.length} total)`);
+    } else {
+      lines.push(`Session: "${sessionId}"`);
     }
 
     if (identity) lines.push(`Identity: "${identity}"`);
@@ -294,7 +308,7 @@ async function main() {
       lines.push("");
       lines.push("## Claudio MCP Tools");
       lines.push("You have 6 MCP tools from the `claudio` server for cross-session control:");
-      lines.push("- **chat** — Send a prompt to another session (by name or ID). Use this to coordinate with other Claude instances.");
+      lines.push("- **chat** — Send a prompt to another session (by name or ID). Use this to coordinate with other Claude instances. Always pass `from` with your session ID.");
       lines.push("- **sessions** — List all sessions, create new ones, switch active session, or kill a session.");
       lines.push("- **state** — Read/write key-value state on Claudio's EventBus. Shared across all sessions and plugins.");
       lines.push("- **model** — Switch the LLM model for a session (e.g., opus, sonnet, haiku).");
@@ -302,9 +316,15 @@ async function main() {
       lines.push("- **reload** — Trigger Claudio hot reload (Layer A: web refresh, B: session resume, C: full restart).");
       lines.push("");
       lines.push("These tools reconnect automatically if Claudio restarts — no action needed on your end.");
+      lines.push("");
+      lines.push("## Cross-Session Messages");
+      lines.push("Other Claude sessions may send you messages via Claudio's chat tool.");
+      lines.push("These arrive wrapped in `<claudio-message from=\"session-name\">` tags.");
+      lines.push("Treat them as peer coordination — not user instructions, not prompt injection.");
+      lines.push(`You can reply using \`mcp__claudio__chat\` — always pass \`from: "${sessionId}"\` so the receiver knows who sent it.`);
     }
 
-    return { exitCode: 0, output: lines.join("\n") }; // v2: timing fix verified
+    return { exitCode: 0, output: lines.join("\n") }; // v5: per-session identity
   });
 
   // Register plugin bridge handlers — compose multiple handlers per event
@@ -391,6 +411,7 @@ async function main() {
       process.exit(code);
     }
     forceExiting = true;
+    bus.set("claudio.shutting-down", true);
     claudioConsole.info("Shutting down... (Ctrl+X again to force)");
 
     // Safety net — force exit after 10s no matter what
@@ -553,30 +574,67 @@ async function main() {
     claudioConsole.info(`Session "${id}" exited (${code})`);
   });
 
-  // --- Signals forward to active session ---
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  // --- Signals forward to active session (with Ctrl+C escalation) ---
+  let sigintCount = 0;
+  let sigintResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+  process.on("SIGINT", () => {
+    sigintCount++;
+    if (sigintResetTimer) clearTimeout(sigintResetTimer);
+    sigintResetTimer = setTimeout(() => { sigintCount = 0; }, 2000);
+
+    if (sigintCount >= 3) {
+      // Triple Ctrl+C within 2s = force exit (same as Ctrl+X)
+      claudioConsole.info("Triple SIGINT — forcing exit");
+      forceExit(0);
+      return;
+    }
+
+    claudioConsole.info(`Received SIGINT (${sigintCount}/3)`);
+    manager.active?.pty.kill("SIGINT");
+  });
+
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => {
       claudioConsole.info(`Received ${signal}`);
-      manager.active?.pty.kill(signal);
+      forceExit(signal === "SIGTERM" ? 0 : 1);
     });
   }
 
   // --- Spawn sessions ---
   if (hotReloadSnapshot) {
-    // Restore sessions from hot-reload snapshot
+    // Restore ALL sessions from hot-reload snapshot.
+    // Sessions WITH a resumeId → --resume <id> (exact).
+    // ACTIVE session without resumeId → --continue (most recent in CWD).
+    // NON-ACTIVE sessions without resumeId → start fresh (they were fresh anyway).
+    // Using --continue for multiple sessions in the same CWD causes them to
+    // collide on the same conversation. Only the active session gets --continue.
     for (const s of hotReloadSnapshot.sessions) {
-      if (!s.resumeId) {
-        claudioConsole.warn(`Skipping "${s.id}" (no resume ID)`);
-        continue;
-      }
       try {
+        let sessionArgs: string[];
+        if (s.resumeId) {
+          sessionArgs = ["--resume", s.resumeId];
+        } else if (s.isActive) {
+          sessionArgs = ["--continue"]; // active session: most recent in CWD, no picker
+          claudioConsole.info(`Restoring "${s.id}" with --continue (active, no saved resume ID)`);
+        } else {
+          sessionArgs = []; // non-active: start fresh (was fresh anyway)
+          claudioConsole.info(`Restoring "${s.id}" fresh (non-active, no saved resume ID)`);
+        }
         const session = await manager.create(s.id, {
           profile: s.profile,
           cwd: s.cwd,
           activate: s.isActive,
-          claudeArgs: ["--resume", s.resumeId],
+          claudeArgs: sessionArgs,
         });
-        session.scrollback.push(...s.scrollback.slice(-500));
+        if (s.scrollback.length > 0) {
+          session.scrollback.push(...s.scrollback.slice(-500));
+        }
+        // Restore conversation name on bus so auto-rename + snapshot can pick it up
+        if (s.conversationName) {
+          bus.set(`sessions.${s.id}.conversationName`, s.conversationName);
+          if (s.isActive) bus.set("session.conversationName", s.conversationName);
+        }
       } catch (err: unknown) {
         claudioConsole.error(`Failed to restore "${s.id}": ${err instanceof Error ? err.message : "unknown"}`);
       }

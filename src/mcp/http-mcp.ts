@@ -82,7 +82,7 @@ const TOOLS = [
       properties: {
         prompt: { type: "string", description: "The prompt to send to inner Claude" },
         session: { type: "string", description: "Session ID (default: 'main')" },
-        timeout: { type: "number", description: "Timeout in seconds (default: 120, max: 600)" },
+        from: { type: "string", description: "Your session ID (for cross-session message tagging)" },
       },
       required: ["prompt"],
     },
@@ -159,6 +159,49 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "call",
+    description:
+      "Call Jocelyn on the phone for a live voice conversation. " +
+      "Use when you need real-time voice input, want to ask a question, " +
+      "or need to notify her about something important. " +
+      "Requires --voice-call flag on Claudio daemon.",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        message: {
+          type: "string",
+          description: "What to say when the call connects (greeting/question)",
+        },
+        to: {
+          type: "string",
+          description: "Phone number to call (default: Jocelyn's number from config)",
+        },
+        session: {
+          type: "string",
+          description: "Which Claude session is calling (default: caller's session)",
+        },
+      },
+      required: ["message"],
+    },
+  },
+  {
+    name: "speak",
+    description:
+      "Speak text through an active voice call via TTS. " +
+      "Use this to respond during a live phone conversation. " +
+      "The text will be synthesized and played through the phone speaker.",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        text: {
+          type: "string",
+          description: "The text to speak aloud through the phone",
+        },
+      },
+      required: ["text"],
+    },
+  },
 ];
 
 // ── Tool handler dispatch ─────────────────────────────────────────────
@@ -172,23 +215,20 @@ function createToolHandler(claudioFetch: ReturnType<typeof createFetcher>) {
           return { isError: true, content: [{ type: "text" as const, text: "prompt is required" }] };
         }
         const session = (args.session as string) || "main";
-        const timeout = typeof args.timeout === "number"
-          ? Math.min(Math.max(args.timeout, 5), 600)
-          : 120;
+        const from = typeof args.from === "string" ? args.from : undefined;
         try {
           const result = await claudioFetch(`/api/sessions/${encodeURIComponent(session)}/chat`, {
             method: "POST",
-            body: { prompt, timeout },
-            timeout: (timeout + 10) * 1000,
-          });
-          const response = (result as Record<string, unknown>).response as string;
-          return { content: [{ type: "text" as const, text: response }] };
+            body: { prompt, from },
+            timeout: 15000, // delivery should be fast — no response wait
+          }) as Record<string, unknown>;
+          const delivered = result.delivered ? "Message delivered" : "Delivery uncertain";
+          return { content: [{ type: "text" as const, text: `${delivered} to session "${session}". The other Claude will process it asynchronously — use mcp__claudio__chat to check back or wait for them to message you.` }] };
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : "Chat failed";
-          const isTimeout = msg.includes("Timeout") || msg.includes("abort");
           return {
             isError: true,
-            content: [{ type: "text" as const, text: isTimeout ? `Timeout after ${timeout}s waiting for response` : msg }],
+            content: [{ type: "text" as const, text: `Failed to deliver message: ${msg}` }],
           };
         }
       }
@@ -280,6 +320,44 @@ function createToolHandler(claudioFetch: ReturnType<typeof createFetcher>) {
           };
         } catch (err: unknown) {
           return { isError: true, content: [{ type: "text" as const, text: err instanceof Error ? err.message : "Reload failed" }] };
+        }
+      }
+
+      case "call": {
+        const message = args.message as string;
+        if (typeof message !== "string" || !message.trim()) {
+          return { isError: true, content: [{ type: "text" as const, text: "message is required" }] };
+        }
+        try {
+          await claudioFetch("/api/voice/call", {
+            method: "POST",
+            body: {
+              message,
+              to: typeof args.to === "string" ? args.to : undefined,
+              session: typeof args.session === "string" ? args.session : undefined,
+            },
+          });
+          return { content: [{ type: "text" as const, text: "Call initiated. You'll hear Jocelyn's responses via voice.transcript events on the bus." }] };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : "Call failed";
+          return { isError: true, content: [{ type: "text" as const, text: `Failed to initiate call: ${msg}` }] };
+        }
+      }
+
+      case "speak": {
+        const text = args.text as string;
+        if (typeof text !== "string" || !text.trim()) {
+          return { isError: true, content: [{ type: "text" as const, text: "text is required" }] };
+        }
+        try {
+          await claudioFetch("/api/voice/speak", {
+            method: "POST",
+            body: { text },
+          });
+          return { content: [{ type: "text" as const, text: "Spoken." }] };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : "Speak failed";
+          return { isError: true, content: [{ type: "text" as const, text: `Failed to speak: ${msg}` }] };
         }
       }
 

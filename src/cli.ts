@@ -23,6 +23,21 @@ const SNAPSHOT_PATH = join(homedir(), ".claudio", "hot-reload-snapshot.json");
 /** Exit code that core uses to signal "restart me" (Layer C hot reload). */
 const RELOAD_EXIT_CODE = 100;
 
+// ── Daemon subcommand (intercept before spawnCore) ───────────────
+async function main() {
+  if (process.argv[2] === "daemon") {
+    const { handleDaemonCommand } = await import("./daemon.js");
+    await handleDaemonCommand(process.argv[3] ?? "status", process.argv.slice(4));
+    return;
+  }
+  spawnCore();
+}
+
+main().catch(err => {
+  process.stderr.write(`claudio: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});
+
 function spawnCore(): void {
   const env = { ...process.env };
 
@@ -63,4 +78,4 @@ function spawnCore(): void {
   });
 }
 
-spawnCore();
+// spawnCore() — now called from main()

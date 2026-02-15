@@ -155,11 +155,15 @@ function triggerWebRefresh(): void {
 async function triggerSessionReload(): Promise<void> {
   if (!ctx) return;
 
+  // Signal other plugins (voice, etc.) to stop writing to PTYs
+  ctx.bus.set("hot-reload.active", true);
+
   // No web refresh here — Layer B only restarts sessions.
   // Web clients detect the WS drop and auto-reconnect on their own.
 
   const manager = ctx.bus.get("sessions.manager") as SessionManager | undefined;
   if (!manager) {
+    ctx.bus.set("hot-reload.active", false);
     claudioConsole.warn("[hot-reload] Layer B: no session manager available");
     return;
   }
@@ -187,15 +191,24 @@ async function triggerSessionReload(): Promise<void> {
     const session = manager.sessions.get(info.id);
     if (!session) continue;
 
-    // Get resume ID (active session: from bus; background: from session.state)
+    // Get resume ID: bus first, then session map file as fallback.
+    // The bus capture-resume-id hook often doesn't fire (Claude's PTY output
+    // may not match the regex), so the session map is the reliable source.
     const isActive = info.id === manager.activeId;
-    const resumeId = isActive
+    let resumeId = isActive
       ? (ctx.bus.get("session.resumeId") as string | undefined)
       : (session.state.get("session.resumeId") as string | undefined);
 
+    // Fallback: read from session map file (persisted by auto-rename plugin)
     if (!resumeId) {
-      claudioConsole.warn(`[hot-reload] Skipping "${info.id}" (no resume ID)`);
-      continue;
+      try {
+        const { getByProfile } = await import("./auto-rename.js");
+        const entry = getByProfile(session.profile);
+        if (entry?.entry.resumeId) {
+          resumeId = entry.entry.resumeId;
+          claudioConsole.info(`[hot-reload] Got resume ID from session map for "${info.id}": ${resumeId.slice(0, 8)}...`);
+        }
+      } catch { /* auto-rename not available */ }
     }
 
     try {
@@ -232,10 +245,21 @@ async function triggerSessionReload(): Promise<void> {
         process.stdout.write("\x1bc"); // full terminal reset
       }
 
-      // Respawn with --resume
+      // Respawn: --resume <id> if known, --continue for active session, fresh for others.
+      // Using --continue for multiple sessions in the same CWD causes collision.
+      let sessionArgs: string[];
+      if (resumeId) {
+        sessionArgs = ["--resume", resumeId];
+      } else if (isActive) {
+        sessionArgs = ["--continue"]; // active: most recent in CWD
+        claudioConsole.info(`[hot-reload] Restoring "${info.id}" with --continue (active, no saved resume ID)`);
+      } else {
+        sessionArgs = []; // non-active: start fresh (was fresh anyway)
+        claudioConsole.info(`[hot-reload] Restoring "${info.id}" fresh (non-active, no saved resume ID)`);
+      }
       const newSession = await manager.create(info.id, {
         activate: isActive,
-        claudeArgs: ["--resume", resumeId],
+        claudeArgs: sessionArgs,
       });
 
       // Force resize to trigger Claude's UI repaint
@@ -257,6 +281,9 @@ async function triggerSessionReload(): Promise<void> {
       claudioConsole.error(`[hot-reload] Failed to restart "${info.id}": ${err instanceof Error ? err.message : "unknown"}`);
     }
   }
+
+  // Clear the guard so plugins can write to PTYs again
+  if (ctx) ctx.bus.set("hot-reload.active", false);
 }
 
 /**
@@ -293,14 +320,15 @@ function scheduleAutoContinue(
     hrLog(`FIRING auto-continue for "${sessionId}" — writing prompt to PTY`);
     claudioConsole.info(`[hot-reload] Auto-continue: submitting prompt to "${sessionId}"`);
     // Write text first, then send \r after delay — same pattern as ralph.
-    // After Layer C restart, Claude needs more time to initialize readline.
-    // 500ms gives --resume sessions time to fully load before enter.
+    // After Layer C restart, Claude needs extra time to fully initialize
+    // readline after --resume loads conversation history. 1500ms works
+    // reliably where 500ms sometimes doesn't.
     session.pty.write(PROMPT);
-    hrLog(`FIRED text write for "${sessionId}" — scheduling \\r in 500ms`);
+    hrLog(`FIRED text write for "${sessionId}" — scheduling \\r in 1500ms`);
     setTimeout(() => {
       hrLog(`SENDING \\r to "${sessionId}"`);
       session.pty.write("\r");
-    }, 500);
+    }, 1500);
   };
 
   const isIdle = (): boolean => {
@@ -347,9 +375,22 @@ function scheduleAutoContinue(
 /** Exit code that tells the shell supervisor to respawn the engine. */
 const RELOAD_EXIT_CODE = 100;
 
-function triggerSelfReload(): void {
+async function triggerSelfReload(): Promise<void> {
   if (!ctx || reloading) return;
   reloading = true;
+  ctx.bus.set("hot-reload.active", true);
+
+  // Close watcher immediately — prevents re-entrant triggers from subsequent
+  // fs.watch callbacks that can fire during the async snapshot save below.
+  if (watcher) {
+    watcher.close();
+    watcher = null;
+  }
+  // Kill any pending debounce timers
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
 
   claudioConsole.info("[hot-reload] Layer C: restarting engine (shell will respawn)");
   showToast({ message: "\x1b[35m↻ Engine restart…\x1b[0m", durationMs: 5000 });
@@ -387,7 +428,7 @@ function triggerSelfReload(): void {
 
   try {
     hrLog(`Layer C: saving snapshot with autoContinueSessions=${JSON.stringify(extras.autoContinueSessions)}`);
-    saveSnapshot(manager, ctx.bus, extras);
+    await saveSnapshot(manager, ctx.bus, extras);
     hrLog(`Layer C: snapshot saved to ${SNAPSHOT_PATH}`);
     claudioConsole.info(`[hot-reload] Snapshot saved to ${SNAPSHOT_PATH}`);
   } catch (err: unknown) {
@@ -397,13 +438,8 @@ function triggerSelfReload(): void {
     return;
   }
 
-  // Close watcher before exit
-  if (watcher) {
-    watcher.close();
-    watcher = null;
-  }
-
   // Exit with reload code — shell supervisor will respawn us
+  // (watcher already closed at top of this function)
   claudioConsole.info("[hot-reload] Exiting for shell respawn");
   process.exit(RELOAD_EXIT_CODE);
 }
@@ -479,7 +515,7 @@ function onFileChange(filename: string | null): void {
         triggerSessionReload().catch(() => {});
         break;
       case "self":
-        triggerSelfReload();
+        triggerSelfReload().catch(() => {});
         break;
     }
   }, 750);

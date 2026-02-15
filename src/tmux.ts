@@ -77,8 +77,9 @@ function visibleLength(s: string): number {
   return s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").replace(/\x1b[()][A-Z0-9]/g, "").replace(/\x1b[=>7-8]/g, "").length;
 }
 
-/** Write text to a specific row, right-aligned. Suppressed when scrolled up. */
+/** Write text to a specific row, right-aligned. Suppressed when scrolled up or non-TTY. */
 function writeToRow(row: number, text: string): void {
+  if (!process.stdout.isTTY) return;
   if (isScrolledUp()) return;
   const cols = process.stdout.columns || 80;
   const len = visibleLength(text);

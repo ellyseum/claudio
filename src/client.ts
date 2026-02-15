@@ -42,6 +42,8 @@ export async function connectClient(opts: ClientOptions): Promise<number> {
         const live = sessions.find(s => !s.exited);
         if (!live) {
           process.stderr.write("No live sessions on daemon.\n");
+          process.stderr.write(`Web UI: ${url}\n`);
+          process.stderr.write("Create one: claudio --claudio-attach --claudio-new\n");
           return 1;
         }
         sessionId = live.id;

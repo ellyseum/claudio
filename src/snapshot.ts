@@ -26,6 +26,7 @@ export interface ClaudioSnapshot {
     profile: string;
     cwd: string;
     resumeId: string | undefined;
+    conversationName: string | undefined;
     scrollback: string[];
     args: string[];
     isActive: boolean;
@@ -52,7 +53,7 @@ export interface SaveExtras {
  * Save a snapshot of the current Claudio state to disk.
  * Writes atomically via .tmp → rename.
  */
-export function saveSnapshot(manager: SessionManager, bus: EventBus, extras: SaveExtras): void {
+export async function saveSnapshot(manager: SessionManager, bus: EventBus, extras: SaveExtras): Promise<void> {
   const webUrl = bus.get("web.url") as string | undefined;
   const webToken = bus.get("web.token") as string | undefined;
   const webPort = bus.get("web.port") as number | undefined;
@@ -71,20 +72,37 @@ export function saveSnapshot(manager: SessionManager, bus: EventBus, extras: Sav
   // Save bus state for the active session first (it's on the bus, not in session.state)
   const activeResumeId = bus.get("session.resumeId") as string | undefined;
 
+  // Fallback: load session map for sessions without bus resumeId
+  // Look up by conversation name (bus key) which is unique per session
+  let sessionMapResumeIds: Record<string, string> = {};
+  try {
+    const { getSessionMap } = await import("./builtin/auto-rename.js");
+    const map = getSessionMap();
+    for (const info of manager.list()) {
+      // Conversation name is stored per-session on the bus by auto-rename
+      const convName = bus.get(`sessions.${info.id}.conversationName`) as string | undefined;
+      if (convName && map[convName]?.resumeId) {
+        sessionMapResumeIds[info.id] = map[convName].resumeId!;
+      }
+    }
+  } catch { /* auto-rename not available */ }
+
   for (const info of manager.list()) {
     const session = manager.sessions.get(info.id);
     if (!session || session.exitCode !== undefined) continue;
 
     const isActive = info.id === manager.activeId;
-    const resumeId = isActive
-      ? activeResumeId
-      : (session.state.get("session.resumeId") as string | undefined);
+    const resumeId = (isActive ? activeResumeId : (session.state.get("session.resumeId") as string | undefined))
+      ?? sessionMapResumeIds[info.id]; // fallback to session map
+
+    const conversationName = bus.get(`sessions.${info.id}.conversationName`) as string | undefined;
 
     sessions.push({
       id: info.id,
       profile: session.profile,
       cwd: session.cwd,
       resumeId,
+      conversationName,
       scrollback: session.scrollback.slice(-500),
       args: session.args,
       isActive,

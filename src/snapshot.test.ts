@@ -33,7 +33,7 @@ describe("Snapshot", () => {
   });
 
   describe("saveSnapshot + loadSnapshot round-trip", () => {
-    it("saves and loads a valid snapshot", () => {
+    it("saves and loads a valid snapshot", async () => {
       const bus = createEventBus();
       bus.set("web.url", "https://localhost:3100");
       bus.set("web.token", "test-token-123");
@@ -68,7 +68,7 @@ describe("Snapshot", () => {
         ],
       } as any;
 
-      saveSnapshot(mockManager, bus, { profile: "user", identity: "dev", debug: true });
+      await saveSnapshot(mockManager, bus, { profile: "user", identity: "dev", debug: true });
 
       const snapshot = loadSnapshot();
       expect(snapshot).not.toBeNull();
@@ -87,7 +87,7 @@ describe("Snapshot", () => {
       expect(snapshot!.debug).toBe(true);
     });
 
-    it("skips exited sessions", () => {
+    it("skips exited sessions", async () => {
       const bus = createEventBus();
       bus.set("web.port", 3100);
       bus.set("web.token", "tok");
@@ -110,7 +110,7 @@ describe("Snapshot", () => {
         ],
       } as any;
 
-      saveSnapshot(mockManager, bus, { profile: "user", debug: false });
+      await saveSnapshot(mockManager, bus, { profile: "user", debug: false });
       const snapshot = loadSnapshot();
       expect(snapshot!.sessions).toHaveLength(1);
       expect(snapshot!.sessions[0].id).toBe("main");

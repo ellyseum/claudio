@@ -60,6 +60,14 @@ async function killSession(id: string): Promise<void> {
   if (!confirm('Kill session "' + id + '"?')) return;
   try {
     await killSessionApi(id);
+    // Server now kills + removes. Close the pane on our side.
+    const paneId = findPaneIdForSession(id);
+    if (paneId != null && state.panes.size > 1) {
+      closePane(paneId);
+    }
+    // Remove from local session list
+    state.sessions = state.sessions.filter(s => s.id !== id);
+    updateTabs();
   } catch {
     logConsole("error", "Failed to kill session");
   }

@@ -1,6 +1,6 @@
 import type { EventWsMsg } from "../types.js";
 import { state, findPaneIdForSession, hasActiveSession } from "../state/app-state.js";
-import { setPaneStatus, ensurePaneForSession } from "../panes/pane-manager.js";
+import { setPaneStatus, ensurePaneForSession, closePane } from "../panes/pane-manager.js";
 import { updateTabs } from "../ui/tab-bar.js";
 import { logConsole } from "../ui/console-panel.js";
 import { soundSuccess, soundError, soundAttention, soundSessionExit } from "../notifications/sounds.js";
@@ -34,10 +34,10 @@ function handleEventMessage(msg: EventWsMsg): void {
   switch (msg.type) {
     case "sessions":
       state.sessions = msg.list;
-      // Create panes for new sessions that don't have one
+      // Create panes for new sessions that don't have one (don't steal focus)
       for (const s of msg.list) {
         if (!findPaneIdForSession(s.id) && !s.exited) {
-          ensurePaneForSession(s.id, s.profile);
+          ensurePaneForSession(s.id, s.profile, false);
         }
       }
       // Mark exited panes
@@ -79,12 +79,30 @@ function handleEventMessage(msg: EventWsMsg): void {
       acquireWakeLock();
       break;
 
-    case "session.exited":
+    case "session.exited": {
       logConsole("session", "exited: " + msg.id + " (code " + msg.code + ")");
       soundSessionExit();
       sendNotification("Session Exited", msg.id + " exited (code " + msg.code + ")", "exit-" + msg.id, msg.id);
+      // Close the pane for the exited session (after a brief delay for the exit message to show)
+      setTimeout(() => {
+        const paneId = findPaneIdForSession(msg.id);
+        if (paneId != null) {
+          if (state.panes.size > 1) {
+            closePane(paneId);
+          } else {
+            // Last pane — can't close, just mark as exited
+            setPaneStatus(paneId, "exited");
+            const pane = state.panes.get(paneId);
+            if (pane) pane.el.classList.add("exited");
+          }
+        }
+        // Remove from session list
+        state.sessions = state.sessions.filter(s => s.id !== msg.id);
+        updateTabs();
+      }, 1500);
       if (!hasActiveSession()) releaseWakeLock();
       break;
+    }
 
     case "session.switched":
       logConsole("session", "local switch: " + msg.from + " -> " + msg.to);

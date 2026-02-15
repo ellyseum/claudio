@@ -191,6 +191,7 @@ export function splitNode(
   direction: "horizontal" | "vertical",
   callback: ((paneId: number) => void) | null,
   newSessionId: string | null,
+  focus = true,
 ): void {
   const targetNode = findNodeByPaneId(state.rootNode, targetPaneId);
   if (!targetNode) return;
@@ -275,7 +276,7 @@ export function splitNode(
     });
   });
 
-  focusPane(newPaneId);
+  if (focus) focusPane(newPaneId);
   if (callback) callback(newPaneId);
 }
 
@@ -344,7 +345,7 @@ export function closePane(paneId: number): void {
 }
 
 // ── Ensure a pane exists for a session ──────────────────────
-export function ensurePaneForSession(sessionId: string, profile?: string): void {
+export function ensurePaneForSession(sessionId: string, profile?: string, focus = true): void {
   if (findPaneIdForSession(sessionId)) return;
   if (state.pendingSplitSessions.has(sessionId)) return;
 
@@ -357,11 +358,11 @@ export function ensurePaneForSession(sessionId: string, profile?: string): void 
     container.appendChild(wrapper);
     const paneId = createTerminalPane(sessionId, profile || "", wrapper);
     state.rootNode = { type: "terminal", paneId, element: wrapper };
-    focusPane(paneId);
+    if (focus) focusPane(paneId);
   } else {
     const targetPaneId = state.focusedPaneId || state.panes.keys().next().value;
     if (targetPaneId != null) {
-      splitNode(targetPaneId, "horizontal", null, sessionId);
+      splitNode(targetPaneId, "horizontal", null, sessionId, focus);
     }
   }
 }
