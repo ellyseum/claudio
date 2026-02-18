@@ -211,7 +211,8 @@ function queueForNextIdle(session: Session, name: string, pluginCtx: PluginConte
  */
 function discoverConversationId(cwd: string): string | null {
   // Claude's project slug is the CWD with / replaced by -
-  const slug = cwd.replace(/^\//, "").replace(/\//g, "-");
+  // Claude Code's slug: replace ALL / with - (including leading, giving "-home-...")
+  const slug = cwd.replace(/\//g, "-");
   const dir = path.join(os.homedir(), ".claude", "projects", slug);
 
   try {

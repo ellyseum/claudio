@@ -98,7 +98,8 @@ function cleanupSessionState(state: JsonlSessionState): void {
  * Reuses the same slug derivation as auto-rename.ts.
  */
 export function discoverJsonlPath(cwd: string): string | null {
-  const slug = cwd.replace(/^\//, "").replace(/\//g, "-");
+  // Claude Code's slug: replace ALL / with - (including leading, giving "-home-...")
+  const slug = cwd.replace(/\//g, "-");
   const dir = path.join(os.homedir(), ".claude", "projects", slug);
 
   try {

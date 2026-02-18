@@ -11,6 +11,7 @@
 import { watch, readFileSync, readdirSync, statSync, appendFileSync, type FSWatcher } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 // ── Debug file logger (survives Layer C restarts) ───────────
@@ -198,26 +199,59 @@ async function triggerSessionReload(): Promise<void> {
     let resumeId = isActive
       ? (ctx.bus.get("session.resumeId") as string | undefined)
       : (session.state.get("session.resumeId") as string | undefined);
+    const resumeIdSource = resumeId ? (isActive ? "bus(active)" : "bus(session)") : "none";
+    hrLog(`Layer B: "${info.id}" resumeId=${resumeId?.slice(0, 8) ?? "null"} (from: ${resumeIdSource}), isActive=${isActive}, profile=${session.profile}`);
 
-    // Fallback: read from session map file (persisted by auto-rename plugin)
+    // Fallback 1: read from session map file (persisted by auto-rename plugin)
     if (!resumeId) {
       try {
         const { getByProfile } = await import("./auto-rename.js");
         const entry = getByProfile(session.profile);
+        hrLog(`Layer B: "${info.id}" auto-rename lookup: entry=${entry ? JSON.stringify({ resumeId: entry.entry.resumeId?.slice(0, 8), mapName: entry.name }) : "null"}`);
         if (entry?.entry.resumeId) {
           resumeId = entry.entry.resumeId;
           claudioConsole.info(`[hot-reload] Got resume ID from session map for "${info.id}": ${resumeId.slice(0, 8)}...`);
         }
-      } catch { /* auto-rename not available */ }
+      } catch (e) {
+        hrLog(`Layer B: "${info.id}" auto-rename import failed: ${e instanceof Error ? e.message : "unknown"}`);
+      }
+    }
+
+    // Fallback 2: discover from most recent JSONL file in Claude's project dir
+    if (!resumeId) {
+      try {
+        const slug = session.cwd.replace(/\//g, "-");
+        const jsonlDir = path.join(os.homedir(), ".claude", "projects", slug);
+        const files = readdirSync(jsonlDir)
+          .filter((f: string) => f.endsWith(".jsonl") && !f.startsWith("."))
+          .map((f: string) => {
+            try {
+              const st = statSync(path.join(jsonlDir, f));
+              return { name: f, mtime: st.mtimeMs };
+            } catch { return null; }
+          })
+          .filter((f: { name: string; mtime: number } | null): f is { name: string; mtime: number } => f !== null)
+          .sort((a: { mtime: number }, b: { mtime: number }) => b.mtime - a.mtime);
+        if (files.length > 0) {
+          resumeId = files[0].name.replace(/\.jsonl$/, "");
+          hrLog(`Layer B: "${info.id}" JSONL discovery: found ${files.length} files, using ${resumeId.slice(0, 8)}... (mtime ${new Date(files[0].mtime).toISOString()})`);
+        } else {
+          hrLog(`Layer B: "${info.id}" JSONL discovery: no files in ${jsonlDir}`);
+        }
+      } catch (e) {
+        hrLog(`Layer B: "${info.id}" JSONL discovery failed: ${e instanceof Error ? e.message : "unknown"}`);
+      }
     }
 
     try {
       // Kill
+      hrLog(`Layer B: killing "${info.id}"`);
       manager.kill(info.id);
 
       // Wait for exit (10s timeout)
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
+          hrLog(`Layer B: TIMEOUT waiting for "${info.id}" to exit`);
           claudioConsole.warn(`[hot-reload] Timeout waiting for "${info.id}" to exit`);
           manager.off("session-exit", onExit);
           resolve();
@@ -240,6 +274,16 @@ async function triggerSessionReload(): Promise<void> {
       // Remove so we can reuse the ID
       manager.remove(info.id);
 
+      // Clear stale bus state from old session — new parser starts fresh
+      // but won't publish until it sees parseable glyphs. Without this,
+      // isIdle() reads the old session's activity and thinks we're busy.
+      if (isActive) {
+        ctx.bus.set("session.activity", null);
+        ctx.bus.set("session.blocking", false);
+        ctx.bus.set("session.blockingType", "none");
+      }
+      ctx.bus.set(`sessions.${info.id}.state`, undefined);
+
       // Reset terminal before respawn — clears garbled state from old session
       if (isActive) {
         process.stdout.write("\x1bc"); // full terminal reset
@@ -257,14 +301,17 @@ async function triggerSessionReload(): Promise<void> {
         sessionArgs = []; // non-active: start fresh (was fresh anyway)
         claudioConsole.info(`[hot-reload] Restoring "${info.id}" fresh (non-active, no saved resume ID)`);
       }
+      hrLog(`Layer B: creating session "${info.id}" with args: ${JSON.stringify(sessionArgs)}`);
       const newSession = await manager.create(info.id, {
         activate: isActive,
         claudeArgs: sessionArgs,
       });
+      hrLog(`Layer B: session "${info.id}" created, pty pid=${(newSession as unknown as { pty: { pid?: number } }).pty?.pid ?? "?"}`);
 
       // Force resize to trigger Claude's UI repaint
       if (isActive && process.stdout.columns && process.stdout.rows) {
         newSession.pty.resize(process.stdout.columns, process.stdout.rows);
+        hrLog(`Layer B: resized "${info.id}" to ${process.stdout.columns}x${process.stdout.rows}`);
       }
 
       claudioConsole.info(`[hot-reload] Session "${info.id}" restarted`);
@@ -276,6 +323,8 @@ async function triggerSessionReload(): Promise<void> {
       if (wasActive.has(info.id) && ctx) {
         hrLog(`Layer B: session "${info.id}" was active — scheduling auto-continue`);
         scheduleAutoContinue(info.id, newSession, isActive, ctx);
+      } else {
+        hrLog(`Layer B: session "${info.id}" was NOT active — no auto-continue (wasActive=${[...wasActive].join(",")})`);
       }
     } catch (err: unknown) {
       claudioConsole.error(`[hot-reload] Failed to restart "${info.id}": ${err instanceof Error ? err.message : "unknown"}`);
@@ -300,16 +349,19 @@ function scheduleAutoContinue(
   const PROMPT = "Continue from where you left off.";
   const SETTLE_MS = 1000;  // wait 1s of stable idle before sending
   const MAX_WAIT_MS = 30000; // give up after 30s
+  const STARTUP_DELAY_MS = 5000; // wait 5s for --resume to load before checking idle
 
   hrLog(`scheduleAutoContinue("${sessionId}", isActive=${isActive})`);
 
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
   let fired = false;
 
   const cleanup = () => {
     if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
     if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     pluginCtx.bus.off("session", onSessionEvent);
   };
 
@@ -317,34 +369,60 @@ function scheduleAutoContinue(
     if (fired) return;
     fired = true;
     cleanup();
-    hrLog(`FIRING auto-continue for "${sessionId}" — writing prompt to PTY`);
+    // Snapshot bus state at fire time for debugging
+    const busActivity = pluginCtx.bus.get("session.activity");
+    const busBlocking = pluginCtx.bus.get("session.blocking");
+    const busMode = pluginCtx.bus.get("session.mode");
+    const busResumeId = pluginCtx.bus.get("session.resumeId");
+    hrLog(`FIRING auto-continue for "${sessionId}" — bus: activity=${JSON.stringify(busActivity)}, blocking=${busBlocking}, mode=${busMode}, resumeId=${typeof busResumeId === "string" ? busResumeId.slice(0, 8) : busResumeId}`);
     claudioConsole.info(`[hot-reload] Auto-continue: submitting prompt to "${sessionId}"`);
     // Write text first, then send \r after delay — same pattern as ralph.
     // After Layer C restart, Claude needs extra time to fully initialize
     // readline after --resume loads conversation history. 1500ms works
     // reliably where 500ms sometimes doesn't.
-    session.pty.write(PROMPT);
-    hrLog(`FIRED text write for "${sessionId}" — scheduling \\r in 1500ms`);
+    try {
+      session.pty.write(PROMPT);
+      hrLog(`FIRED text write for "${sessionId}" — scheduling \\r in 1500ms`);
+    } catch (e) {
+      hrLog(`FAILED text write for "${sessionId}": ${e instanceof Error ? e.message : "unknown"}`);
+      return;
+    }
     setTimeout(() => {
-      hrLog(`SENDING \\r to "${sessionId}"`);
-      session.pty.write("\r");
+      try {
+        hrLog(`SENDING \\r to "${sessionId}"`);
+        session.pty.write("\r");
+        hrLog(`\\r sent successfully to "${sessionId}"`);
+      } catch (e) {
+        hrLog(`FAILED \\r write for "${sessionId}": ${e instanceof Error ? e.message : "unknown"}`);
+      }
     }, 1500);
   };
 
+  let idleCheckCount = 0;
   const isIdle = (): boolean => {
+    idleCheckCount++;
     if (isActive) {
       const activity = pluginCtx.bus.get("session.activity");
       const blocking = pluginCtx.bus.get("session.blocking");
-      return activity == null && !blocking;
+      const result = activity == null && !blocking;
+      if (idleCheckCount <= 5 || idleCheckCount % 5 === 0) {
+        hrLog(`isIdle(#${idleCheckCount}) for "${sessionId}": activity=${JSON.stringify(activity)}, blocking=${blocking} → ${result}`);
+      }
+      return result;
     }
     // Background session: check per-session state
     const state = pluginCtx.bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
-    return state?.activity == null && !state?.blocking;
+    const result = state?.activity == null && !state?.blocking;
+    if (idleCheckCount <= 5 || idleCheckCount % 5 === 0) {
+      hrLog(`isIdle(#${idleCheckCount}) bg "${sessionId}": activity=${JSON.stringify(state?.activity)}, blocking=${state?.blocking} → ${result}`);
+    }
+    return result;
   };
 
   const resetSettle = () => {
     if (settleTimer) clearTimeout(settleTimer);
     if (isIdle()) {
+      hrLog(`resetSettle: "${sessionId}" is idle — starting ${SETTLE_MS}ms settle timer`);
       settleTimer = setTimeout(fire, SETTLE_MS);
     } else {
       settleTimer = null;
@@ -356,8 +434,22 @@ function scheduleAutoContinue(
     resetSettle();
   };
 
-  // Listen for session state changes
-  pluginCtx.bus.on("session", onSessionEvent);
+  // Listen for session state changes (only after startup delay)
+  // Don't wire immediately — Claude needs time to load with --resume.
+  hrLog(`waiting ${STARTUP_DELAY_MS}ms startup delay before checking idle for "${sessionId}"`);
+
+  // Capture early PTY output for debugging (first 10 chunks)
+  let ptyChunks = 0;
+  const ptyDataHandler = (data: Buffer | string) => {
+    if (ptyChunks >= 10) return;
+    ptyChunks++;
+    const text = typeof data === "string" ? data : data.toString("utf-8");
+    const clean = text.replace(/[\x00-\x1f\x7f-\x9f]/g, ".").slice(0, 200);
+    hrLog(`PTY[${sessionId}] chunk#${ptyChunks}: "${clean}"`);
+  };
+  try {
+    (session.pty as unknown as { onData?: (cb: (d: Buffer | string) => void) => { dispose: () => void } }).onData?.(ptyDataHandler);
+  } catch { /* node-pty API may differ */ }
 
   // Safety: give up after MAX_WAIT_MS
   maxTimer = setTimeout(() => {
@@ -368,8 +460,21 @@ function scheduleAutoContinue(
     }
   }, MAX_WAIT_MS);
 
-  // Start the settle timer immediately in case session is already idle
-  resetSettle();
+  // After startup delay: wire event listener + start polling
+  setTimeout(() => {
+    if (fired) return;
+    hrLog(`startup delay elapsed for "${sessionId}" — wiring idle detection`);
+    pluginCtx.bus.on("session", onSessionEvent);
+
+    // Poll every 2s as fallback (session events may not fire during --resume)
+    pollTimer = setInterval(() => {
+      if (fired) return;
+      resetSettle();
+    }, 2000);
+
+    // First check immediately
+    resetSettle();
+  }, STARTUP_DELAY_MS);
 }
 
 /** Exit code that tells the shell supervisor to respawn the engine. */
@@ -612,7 +717,7 @@ const plugin: ClaudioPlugin = {
 
     // Seed content hash cache so we can detect actual changes vs tsc re-writes
     seedHashCache(distDir);
-    claudioConsole.info(`[hot-reload] Watching ${distDir} (web-only: ${webOnly}, no-self: ${noSelf}, cached ${hashCache.size} files)`);
+    claudioConsole.info(`[hot-reload] Watching ${distDir} (web-only: ${webOnly}, no-self: ${noSelf}, cached ${hashCache.size} files, v2-instrumented)`);
 
     try {
       watcher = watch(distDir, { recursive: true }, (_event, filename) => {
