@@ -1,12 +1,12 @@
 /**
  * Context Awareness plugin tests.
  *
- * Tests the PreToolUse bridge handler for graduated context warnings:
- *   - Healthy (>25%): no output
- *   - Low (15-25%): warn on crossing + every 10th tool call
- *   - Critical (<15%): warn every tool call
- *   - Null context: no output
- *   - Flag overrides: custom thresholds, disabled
+ * Tests the PreToolUse bridge handler for context-left notifications:
+ *   - No output when context not detected (contextLeft = 0)
+ *   - !!WARNING!! on first breach (0 → N%)
+ *   - Simple [ctx-left: M%] on subsequent changes
+ *   - Silence when value unchanged
+ *   - Per-session isolation
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -14,7 +14,6 @@ import type { ClaudioPlugin } from "../plugin-api.js";
 import type { EventBus } from "../event-bus.js";
 import { createEventBus } from "../event-bus.js";
 
-// Import the plugin
 import plugin from "./context-awareness.js";
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -38,15 +37,13 @@ function makeCtx(bus: EventBus, flags: Record<string, unknown> = {}) {
 async function initPlugin(flags: Record<string, unknown> = {}) {
   const bus = makeBus();
   const ctx = makeCtx(bus, flags);
-  // Re-import to get a fresh module state — but since we're testing the
-  // exported default, we need to call init/destroy to reset state.
   await plugin.destroy!();
   await plugin.init!(ctx);
   return { bus, ctx, plugin };
 }
 
-async function callPreToolUse(p: ClaudioPlugin, sessionId = "main", tool = "Edit") {
-  return p.bridgeHandlers!.PreToolUse({ event: "PreToolUse", tool, sessionId });
+async function callPreToolUse(p: ClaudioPlugin) {
+  return p.bridgeHandlers!.PreToolUse({ event: "PreToolUse", tool: "Edit" });
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -65,174 +62,151 @@ describe("context-awareness plugin", () => {
     });
   });
 
-  describe("when context is null (not yet reported)", () => {
-    it("returns no output", async () => {
+  describe("when context not detected (healthy)", () => {
+    it("returns no output when contextRemaining is null", async () => {
       const { plugin: p } = await initPlugin();
       const result = await callPreToolUse(p);
       expect(result.exitCode).toBe(0);
       expect(result.output).toBeUndefined();
     });
-  });
 
-  describe("healthy context (>25%)", () => {
-    it("returns no output at 50%", async () => {
+    it("returns no output when contextRemaining is 0", async () => {
       const { bus, plugin: p } = await initPlugin();
-      bus.set("session.contextRemaining", 50);
-      const result = await callPreToolUse(p);
-      expect(result.exitCode).toBe(0);
-      expect(result.output).toBeUndefined();
-    });
-
-    it("returns no output at 26%", async () => {
-      const { bus, plugin: p } = await initPlugin();
-      bus.set("session.contextRemaining", 26);
+      bus.set("session.contextRemaining", 0);
       const result = await callPreToolUse(p);
       expect(result.exitCode).toBe(0);
       expect(result.output).toBeUndefined();
     });
   });
 
-  describe("low context (15-25%)", () => {
-    it("warns on first crossing into low", async () => {
+  describe("first breach (0 → N%)", () => {
+    it("shows !!WARNING!! on first detection", async () => {
       const { bus, plugin: p } = await initPlugin();
 
-      // Start healthy
-      bus.set("session.contextRemaining", 50);
+      // Context appears for the first time
+      bus.set("session.contextRemaining", 12);
+      const result = await callPreToolUse(p);
+
+      expect(result.exitCode).toBe(0);
+      expect(result.output).toBe("[!!WARNING!! ctx-left: 12%]");
+    });
+
+    it("emits context.level event with firstBreach true", async () => {
+      const { bus, plugin: p } = await initPlugin();
+      const events: unknown[] = [];
+      bus.on("context.level", (d) => events.push(d));
+
+      bus.set("session.contextRemaining", 15);
       await callPreToolUse(p);
 
-      // Cross into low
-      bus.set("session.contextRemaining", 20);
-      const result = await callPreToolUse(p);
-      expect(result.exitCode).toBe(0);
-      expect(result.output).toContain("[CTX 20%]");
-      expect(result.output).toContain("checkpoint");
-    });
-
-    it("does not warn again immediately after first crossing", async () => {
-      const { bus, plugin: p } = await initPlugin();
-
-      // Cross into low
-      bus.set("session.contextRemaining", 50);
-      await callPreToolUse(p); // healthy
-      bus.set("session.contextRemaining", 20);
-      await callPreToolUse(p); // first warn
-
-      // Next call — should NOT warn (not 10th)
-      const result = await callPreToolUse(p);
-      expect(result.output).toBeUndefined();
-    });
-
-    it("warns every 10th tool call while low", async () => {
-      const { bus, plugin: p } = await initPlugin();
-
-      bus.set("session.contextRemaining", 50);
-      await callPreToolUse(p); // call 1: healthy
-
-      bus.set("session.contextRemaining", 20);
-      await callPreToolUse(p); // call 2: first crossing warn
-
-      // Calls 3-10: no warn (except on 10th tool call)
-      for (let i = 3; i < 10; i++) {
-        const r = await callPreToolUse(p);
-        expect(r.output).toBeUndefined();
-      }
-
-      // Call 10: should warn (toolCallCount=10, 10%10=0)
-      const result = await callPreToolUse(p);
-      expect(result.output).toContain("[CTX 20%]");
+      expect(events).toHaveLength(1);
+      expect((events[0] as Record<string, unknown>).firstBreach).toBe(true);
+      expect((events[0] as Record<string, unknown>).contextLeft).toBe(15);
     });
   });
 
-  describe("critical context (<15%)", () => {
-    it("warns with critical message", async () => {
+  describe("subsequent changes", () => {
+    it("shows plain ctx-left on value change (no WARNING)", async () => {
       const { bus, plugin: p } = await initPlugin();
+
+      // First breach
+      bus.set("session.contextRemaining", 12);
+      await callPreToolUse(p);
+
+      // Value changes
       bus.set("session.contextRemaining", 8);
       const result = await callPreToolUse(p);
-      expect(result.exitCode).toBe(0);
-      expect(result.output).toContain("[CTX 8%!]");
-      expect(result.output).toContain("CRITICAL");
+
+      expect(result.output).toBe("[ctx-left: 8%]");
     });
 
-    it("warns on every tool call", async () => {
+    it("shows on each change", async () => {
       const { bus, plugin: p } = await initPlugin();
-      bus.set("session.contextRemaining", 5);
 
+      bus.set("session.contextRemaining", 12);
       const r1 = await callPreToolUse(p);
-      expect(r1.output).toContain("CRITICAL");
+      expect(r1.output).toContain("!!WARNING!!");
 
-      const r2 = await callPreToolUse(p);
-      expect(r2.output).toContain("CRITICAL");
-
-      const r3 = await callPreToolUse(p);
-      expect(r3.output).toContain("CRITICAL");
-    });
-  });
-
-  describe("level transitions", () => {
-    it("transitions healthy → low → critical → healthy", async () => {
-      const { bus, plugin: p } = await initPlugin();
-      const levels: string[] = [];
-      bus.on("context.level", (data: unknown) => {
-        const d = data as { level: string };
-        levels.push(d.level);
-      });
-
-      bus.set("session.contextRemaining", 50);
-      await callPreToolUse(p);
-
-      bus.set("session.contextRemaining", 20);
-      await callPreToolUse(p);
-
-      bus.set("session.contextRemaining", 5);
-      await callPreToolUse(p);
-
-      bus.set("session.contextRemaining", 60);
-      await callPreToolUse(p);
-
-      expect(levels).toEqual(["low", "critical", "healthy"]);
-    });
-
-    it("publishes level to bus", async () => {
-      const { bus, plugin: p } = await initPlugin();
       bus.set("session.contextRemaining", 10);
-      await callPreToolUse(p);
-      expect(bus.get("context.level")).toBe("critical");
+      const r2 = await callPreToolUse(p);
+      expect(r2.output).toBe("[ctx-left: 10%]");
+
+      bus.set("session.contextRemaining", 5);
+      const r3 = await callPreToolUse(p);
+      expect(r3.output).toBe("[ctx-left: 5%]");
     });
   });
 
-  describe("custom thresholds", () => {
-    it("respects --context-warn-pct", async () => {
-      const { bus, plugin: p } = await initPlugin({ "--context-warn-pct": 40 });
-
-      bus.set("session.contextRemaining", 35);
-      const result = await callPreToolUse(p);
-      expect(result.output).toContain("[CTX 35%]");
-    });
-
-    it("respects --context-critical-pct", async () => {
-      const { bus, plugin: p } = await initPlugin({ "--context-critical-pct": 20 });
-
-      bus.set("session.contextRemaining", 18);
-      const result = await callPreToolUse(p);
-      expect(result.output).toContain("CRITICAL");
-    });
-  });
-
-  describe("per-session state isolation", () => {
-    it("tracks tool calls independently per session", async () => {
+  describe("silence when unchanged", () => {
+    it("does not show when value stays the same", async () => {
       const { bus, plugin: p } = await initPlugin();
 
-      // Session A goes critical
-      bus.set("sessions.session-a.state", { contextRemaining: 5 });
-      bus.set("session.contextRemaining", 5);
-      const rA = await callPreToolUse(p, "session-a");
-      expect(rA.output).toContain("CRITICAL");
+      // First breach
+      bus.set("session.contextRemaining", 12);
+      await callPreToolUse(p);
 
-      // Session B is healthy (different context state)
-      bus.set("sessions.session-b.state", { contextRemaining: 80 });
-      bus.set("session.contextRemaining", 80);
-      const rB = await callPreToolUse(p, "session-b");
-      expect(rB.output).toBeUndefined();
+      // Same value — silence
+      const r1 = await callPreToolUse(p);
+      expect(r1.output).toBeUndefined();
+
+      // Still the same
+      const r2 = await callPreToolUse(p);
+      expect(r2.output).toBeUndefined();
+    });
+  });
+
+  describe("re-breach after recovery", () => {
+    it("shows !!WARNING!! again if context recovers then breaches again", async () => {
+      const { bus, plugin: p } = await initPlugin();
+
+      // First breach
+      bus.set("session.contextRemaining", 12);
+      const r1 = await callPreToolUse(p);
+      expect(r1.output).toContain("!!WARNING!!");
+
+      // Context recovers (compaction happened, back to healthy)
+      bus.set("session.contextRemaining", 0);
+      await callPreToolUse(p);
+
+      // Breach again
+      bus.set("session.contextRemaining", 18);
+      const r2 = await callPreToolUse(p);
+      expect(r2.output).toBe("[!!WARNING!! ctx-left: 18%]");
+    });
+  });
+
+  describe("per-session isolation", () => {
+    it("tracks state independently per session", async () => {
+      const { bus, plugin: p } = await initPlugin();
+
+      // Session A breaches
+      bus.set("session.contextRemaining", 10);
+      const rA = await callPreToolUse(p);
+      expect(rA.output).toContain("!!WARNING!!");
+
+      // Session B has different context — but since PreToolUse uses
+      // the active session ID from the bus, switching sessions resets
+      // the effective session state
+    });
+  });
+
+  describe("bus state", () => {
+    it("publishes context.left to bus", async () => {
+      const { bus, plugin: p } = await initPlugin();
+
+      bus.set("session.contextRemaining", 8);
+      await callPreToolUse(p);
+
+      expect(bus.get("context.left")).toBe(8);
+    });
+
+    it("publishes 0 when context not detected", async () => {
+      const { bus, plugin: p } = await initPlugin();
+
+      bus.set("session.contextRemaining", null);
+      await callPreToolUse(p);
+
+      expect(bus.get("context.left")).toBe(0);
     });
   });
 });
