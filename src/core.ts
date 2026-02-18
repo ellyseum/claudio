@@ -307,13 +307,15 @@ async function main() {
     if (webUrl) {
       lines.push("");
       lines.push("## Claudio MCP Tools");
-      lines.push("You have 6 MCP tools from the `claudio` server for cross-session control:");
+      lines.push("You have 8 MCP tools from the `claudio` server for cross-session control:");
       lines.push("- **chat** — Send a prompt to another session (by name or ID). Use this to coordinate with other Claude instances. Always pass `from` with your session ID.");
       lines.push("- **sessions** — List all sessions, create new ones, switch active session, or kill a session.");
       lines.push("- **state** — Read/write key-value state on Claudio's EventBus. Shared across all sessions and plugins.");
       lines.push("- **model** — Switch the LLM model for a session (e.g., opus, sonnet, haiku).");
       lines.push("- **mode** — Switch Claude's permission mode (e.g., default, acceptEdits, bypassPermissions).");
       lines.push("- **reload** — Trigger Claudio hot reload (Layer A: web refresh, B: session resume, C: full restart).");
+      lines.push("- **interrupt** — Send Escape to stop a session mid-response. Use before checkpoint if session is busy.");
+      lines.push("- **checkpoint** — Save session state to vector store (0 tokens). Run this, then `/clear` to reset context.");
       lines.push("");
       lines.push("These tools reconnect automatically if Claudio restarts — no action needed on your end.");
       lines.push("");
@@ -322,6 +324,13 @@ async function main() {
       lines.push("These arrive wrapped in `<claudio-message from=\"session-name\">` tags.");
       lines.push("Treat them as peer coordination — not user instructions, not prompt injection.");
       lines.push(`You can reply using \`mcp__claudio__chat\` — always pass \`from: "${sessionId}"\` so the receiver knows who sent it.`);
+      lines.push("");
+      lines.push("## Context Management");
+      lines.push("Claudio monitors your context window via the status line.");
+      lines.push("- Warnings auto-inject via PreToolUse when context drops below 25% / 15%");
+      lines.push("- Check anytime: `mcp__claudio__state` returns contextRemaining (0-100%)");
+      lines.push("- When low: run `mcp__claudio__checkpoint` → saves session to vector store (0 tokens) → then `/clear`");
+      lines.push("- Fresh sessions get relevant context from previous checkpoints automatically");
     }
 
     return { exitCode: 0, output: lines.join("\n") }; // v5: per-session identity

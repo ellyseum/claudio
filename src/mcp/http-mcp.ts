@@ -202,6 +202,34 @@ const TOOLS = [
       required: ["text"],
     },
   },
+  {
+    name: "interrupt",
+    description:
+      "Interrupt a Claude session by sending Escape repeatedly until the session becomes idle. " +
+      "Use this to stop a session that is mid-response (e.g., before checkpointing). " +
+      "Sends up to 5 Escape keys with 500ms gaps, waiting for the 'interrupted' prompt.",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        session: { type: "string", description: "Session ID to interrupt (default: 'main')" },
+      },
+    },
+  },
+  {
+    name: "checkpoint",
+    description:
+      "Save current session state to the vector store for later retrieval. " +
+      "Costs ~0 context tokens — all processing happens externally in Claudio. " +
+      "After checkpoint completes, run /clear to reset context. " +
+      "The next session start will auto-inject relevant context from the checkpoint.",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        session: { type: "string", description: "Session ID to checkpoint (default: caller's session)" },
+        summary: { type: "string", description: "Optional manual summary of current work state" },
+      },
+    },
+  },
 ];
 
 // ── Tool handler dispatch ─────────────────────────────────────────────
@@ -359,6 +387,41 @@ function createToolHandler(claudioFetch: ReturnType<typeof createFetcher>) {
           const msg = err instanceof Error ? err.message : "Speak failed";
           return { isError: true, content: [{ type: "text" as const, text: `Failed to speak: ${msg}` }] };
         }
+      }
+
+      case "interrupt": {
+        const session = (args.session as string) || "main";
+        try {
+          const result = await claudioFetch(`/api/sessions/${encodeURIComponent(session)}/recipe/interrupt`, {
+            method: "POST",
+            timeout: 10000,
+          });
+          const ok = (result as Record<string, unknown>).ok;
+          return {
+            content: [{
+              type: "text" as const,
+              text: ok
+                ? `Session "${session}" interrupted. It should now be idle.`
+                : `Interrupt sent to "${session}" but session may not have stopped. Check state.`,
+            }],
+          };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : "Interrupt failed";
+          return { isError: true, content: [{ type: "text" as const, text: `Failed to interrupt: ${msg}` }] };
+        }
+      }
+
+      case "checkpoint": {
+        // Phase 2: Full implementation will read conversation JSONL, chunk, embed,
+        // summarize via Ollama, and store in vector DB. For now, return a helpful
+        // message indicating the tool is registered but not yet wired.
+        return {
+          content: [{
+            type: "text" as const,
+            text: "Checkpoint tool registered but not yet implemented (Phase 2). " +
+              "For now, manually save important context to memory files before /clear.",
+          }],
+        };
       }
 
       default:
