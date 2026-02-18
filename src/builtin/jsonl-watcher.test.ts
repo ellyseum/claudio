@@ -553,6 +553,129 @@ describe("jsonl-watcher parseLine", () => {
   });
 });
 
+// ── Bridge handler tests ─────────────────────────────────────────────
+
+describe("jsonl-watcher bridge handlers", () => {
+  beforeEach(async () => {
+    await plugin.destroy!();
+  });
+
+  async function initPlugin(flags: Record<string, unknown> = {}) {
+    const bus = makeBus();
+    const ctx = makeCtx(bus, flags);
+    await plugin.destroy!();
+    await plugin.init!(ctx);
+    return { bus, ctx };
+  }
+
+  describe("PreToolUse on EnterPlanMode", () => {
+    it("sets session.planMode to true", async () => {
+      const { bus } = await initPlugin();
+
+      const result = await plugin.bridgeHandlers!.PreToolUse({
+        event: "PreToolUse",
+        tool: "EnterPlanMode",
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(bus.get("session.planMode")).toBe(true);
+    });
+
+    it("emits jsonl.planMode.entered", async () => {
+      const { bus } = await initPlugin();
+      const events: unknown[] = [];
+      bus.on("jsonl.planMode.entered", (d) => events.push(d));
+
+      await plugin.bridgeHandlers!.PreToolUse({
+        event: "PreToolUse",
+        tool: "EnterPlanMode",
+      });
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toHaveProperty("timestamp");
+    });
+
+    it("ignores other tools", async () => {
+      const { bus } = await initPlugin();
+
+      await plugin.bridgeHandlers!.PreToolUse({
+        event: "PreToolUse",
+        tool: "Read",
+      });
+
+      expect(bus.get("session.planMode")).toBeUndefined();
+    });
+  });
+
+  describe("PostToolUse on ExitPlanMode", () => {
+    it("captures plan content from input", async () => {
+      const { bus } = await initPlugin();
+      const events: unknown[] = [];
+      bus.on("session.planReady", (d) => events.push(d));
+
+      const planText = "# My Plan\n\n## Steps\n\n1. Do the thing";
+      const result = await plugin.bridgeHandlers!.PostToolUse({
+        event: "PostToolUse",
+        tool: "ExitPlanMode",
+        input: JSON.stringify({ plan: planText }),
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(bus.get("session.plan")).toBe(planText);
+      expect(bus.get("session.planMode")).toBe(false);
+      expect(events).toHaveLength(1);
+      expect((events[0] as Record<string, unknown>).plan).toBe(planText);
+    });
+
+    it("handles input without plan field gracefully", async () => {
+      const { bus } = await initPlugin();
+
+      await plugin.bridgeHandlers!.PostToolUse({
+        event: "PostToolUse",
+        tool: "ExitPlanMode",
+        input: JSON.stringify({ allowedPrompts: [] }),
+      });
+
+      expect(bus.get("session.plan")).toBeUndefined();
+    });
+
+    it("handles malformed input gracefully", async () => {
+      const { bus } = await initPlugin();
+
+      await plugin.bridgeHandlers!.PostToolUse({
+        event: "PostToolUse",
+        tool: "ExitPlanMode",
+        input: "not json",
+      });
+
+      expect(bus.get("session.plan")).toBeUndefined();
+    });
+
+    it("ignores other tools", async () => {
+      const { bus } = await initPlugin();
+
+      await plugin.bridgeHandlers!.PostToolUse({
+        event: "PostToolUse",
+        tool: "Bash",
+        input: JSON.stringify({ command: "ls" }),
+      });
+
+      expect(bus.get("session.plan")).toBeUndefined();
+    });
+
+    it("handles missing input gracefully", async () => {
+      const { bus } = await initPlugin();
+
+      await plugin.bridgeHandlers!.PostToolUse({
+        event: "PostToolUse",
+        tool: "ExitPlanMode",
+      });
+
+      expect(bus.get("session.plan")).toBeUndefined();
+    });
+  });
+});
+
 // ── Plugin lifecycle tests ──────────────────────────────────────────
 
 describe("jsonl-watcher plugin metadata", () => {

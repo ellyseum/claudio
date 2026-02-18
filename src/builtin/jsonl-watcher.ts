@@ -7,6 +7,11 @@
  * and emits bus events for token usage, interrupts, compaction, tool calls,
  * plan mode transitions, model changes, and turn completion.
  *
+ * Also intercepts plan mode via bridge hooks:
+ *   PostToolUse on ExitPlanMode — captures the full plan markdown from
+ *   the tool's input.plan field. Stores on bus as session.plan and emits
+ *   session.planReady for consumers (Ralph, ACP, web UI).
+ *
  * Events emitted (jsonl.* namespace):
  *   jsonl.usage          — per-API-call token breakdown
  *   jsonl.contextSize    — computed context window consumption
@@ -16,11 +21,12 @@
  *   jsonl.planMode.entered / .exiting — plan mode transitions
  *   jsonl.toolUse        — tool call names
  *   jsonl.modelChanged   — model swap detected
+ *   session.planReady    — plan captured from ExitPlanMode
  *
  * Bus state keys:
  *   jsonl.contextSize, jsonl.contextPct, jsonl.model, jsonl.speed,
  *   jsonl.turnCount, jsonl.outputTokens, jsonl.compactionCount,
- *   jsonl.lastInterrupt
+ *   jsonl.lastInterrupt, session.plan, session.planMode
  */
 
 import { existsSync, readFileSync, readdirSync, statSync, watch } from "node:fs";
@@ -359,6 +365,36 @@ const plugin: ClaudioPlugin = {
       default: false,
     },
   ],
+
+  bridgeHandlers: {
+    async PreToolUse(req) {
+      if (req.tool === "EnterPlanMode" && ctx) {
+        ctx.bus.set("session.planMode", true);
+        ctx.bus.emit("jsonl.planMode.entered", { timestamp: new Date().toISOString() });
+      }
+      return { exitCode: 0 };
+    },
+
+    async PostToolUse(req) {
+      if (req.tool === "ExitPlanMode" && ctx && req.input) {
+        try {
+          const parsed = JSON.parse(req.input);
+          const plan = parsed.plan as string | undefined;
+          if (plan) {
+            ctx.bus.set("session.plan", plan);
+            ctx.bus.set("session.planMode", false);
+            ctx.bus.emit("session.planReady", {
+              plan,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        } catch {
+          // Malformed input — skip
+        }
+      }
+      return { exitCode: 0 };
+    },
+  },
 
   async init(pluginCtx) {
     if (pluginCtx.flags["--no-jsonl-watch"]) return;
