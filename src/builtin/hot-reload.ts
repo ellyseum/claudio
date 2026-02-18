@@ -11,7 +11,6 @@
 import { watch, readFileSync, readdirSync, statSync, appendFileSync, type FSWatcher } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 // ── Debug file logger (survives Layer C restarts) ───────────
@@ -217,31 +216,9 @@ async function triggerSessionReload(): Promise<void> {
       }
     }
 
-    // Fallback 2: discover from most recent JSONL file in Claude's project dir
-    if (!resumeId) {
-      try {
-        const slug = session.cwd.replace(/\//g, "-");
-        const jsonlDir = path.join(os.homedir(), ".claude", "projects", slug);
-        const files = readdirSync(jsonlDir)
-          .filter((f: string) => f.endsWith(".jsonl") && !f.startsWith("."))
-          .map((f: string) => {
-            try {
-              const st = statSync(path.join(jsonlDir, f));
-              return { name: f, mtime: st.mtimeMs };
-            } catch { return null; }
-          })
-          .filter((f: { name: string; mtime: number } | null): f is { name: string; mtime: number } => f !== null)
-          .sort((a: { mtime: number }, b: { mtime: number }) => b.mtime - a.mtime);
-        if (files.length > 0) {
-          resumeId = files[0].name.replace(/\.jsonl$/, "");
-          hrLog(`Layer B: "${info.id}" JSONL discovery: found ${files.length} files, using ${resumeId.slice(0, 8)}... (mtime ${new Date(files[0].mtime).toISOString()})`);
-        } else {
-          hrLog(`Layer B: "${info.id}" JSONL discovery: no files in ${jsonlDir}`);
-        }
-      } catch (e) {
-        hrLog(`Layer B: "${info.id}" JSONL discovery failed: ${e instanceof Error ? e.message : "unknown"}`);
-      }
-    }
+    // No further fallbacks. Guessing the wrong session (e.g. most recent JSONL)
+    // is worse than not resuming — it attaches to someone else's conversation,
+    // causes max-listener warnings, and confuses the user.
 
     try {
       // Kill
@@ -287,6 +264,12 @@ async function triggerSessionReload(): Promise<void> {
       // Reset terminal before respawn — clears garbled state from old session
       if (isActive) {
         process.stdout.write("\x1bc"); // full terminal reset
+        // Show loading indicator immediately — without this, the user sees a
+        // blank screen for 3-8s while Claude loads with --resume and thinks
+        // the reload broke. Yellow spinner + message until Claude's own UI takes over.
+        process.stdout.write("\x1b[33m\u23f3 Resuming session");
+        if (resumeId) process.stdout.write(` (${resumeId.slice(0, 8)}...)`);
+        process.stdout.write("\x1b[0m\n");
       }
 
       // Respawn: --resume <id> if known, --continue for active session, fresh for others.
@@ -301,6 +284,14 @@ async function triggerSessionReload(): Promise<void> {
         sessionArgs = []; // non-active: start fresh (was fresh anyway)
         claudioConsole.info(`[hot-reload] Restoring "${info.id}" fresh (non-active, no saved resume ID)`);
       }
+      // Force-clear terminal mode gates. If the terminal plugin activated during
+      // the kill→create gap (race with all-exited → terminal.enter), these gates
+      // would suppress all PTY output from the new session.
+      if (isActive && ctx) {
+        ctx.bus.set("io.muted", false);
+        ctx.bus.set("io.captured", false);
+      }
+
       hrLog(`Layer B: creating session "${info.id}" with args: ${JSON.stringify(sessionArgs)}`);
       const newSession = await manager.create(info.id, {
         activate: isActive,

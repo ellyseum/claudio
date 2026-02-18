@@ -555,8 +555,11 @@ async function main() {
 
     // Check if the exiting session was killed by Claudio (not a natural exit).
     // Only check the active session (the one that triggered all-exited).
+    // Skip if hot-reload is actively replacing sessions — it kills the old
+    // session (manualKill=true) then creates a new one. Without this guard,
+    // the terminal activates in the gap and steals focus from the new session.
     const exitingSession = manager.active;
-    if (exitingSession?.manualKill) {
+    if (exitingSession?.manualKill && !bus.get("hot-reload.active")) {
       claudioConsole.info("Session killed. Entering terminal mode. Ctrl+X to exit Claudio.");
       bus.emit("terminal.enter");
       return;
