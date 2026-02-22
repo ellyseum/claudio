@@ -101,11 +101,13 @@ class SessionParser {
   private ctx: PluginContext;
   private isActive: () => boolean;
   private directWrite: ((data: string) => void) | null;
+  private headless: boolean;
 
   private buffer = "";
   private capturingMessage = false;
   private messageBuf = "";
   private blockingTimeout: ReturnType<typeof setTimeout> | null = null;
+  private modeDriftRetries = 0;
 
   readonly state: SessionState = {
     mode: "default",
@@ -126,11 +128,13 @@ class SessionParser {
     ctx: PluginContext,
     isActive: () => boolean,
     directWrite: (data: string) => void,
+    headless = false,
   ) {
     this.sessionId = sessionId;
     this.ctx = ctx;
     this.isActive = isActive;
     this.directWrite = directWrite;
+    this.headless = headless;
   }
 
   /** Process a chunk of PTY output data */
@@ -254,6 +258,18 @@ class SessionParser {
     if (glyphs === "⏵⏵" || label.includes("bypass")) mode = "bypass";
     else if (glyphs === "⏸" || label.includes("plan")) mode = "plan";
     else if (glyphs === "⏵" || label.includes("accept")) mode = "accept-edits";
+
+    // Mode drift recovery: headless sessions must stay in bypass
+    if (this.headless && mode !== "bypass" && this.modeDriftRetries < 3) {
+      this.modeDriftRetries++;
+      this.ctx.bus.emit(`sessions.${this.sessionId}.modeDrift`, { from: "bypass", to: mode, retry: this.modeDriftRetries });
+      // Send Shift+Tab to cycle back toward bypass mode
+      if (this.directWrite) {
+        setTimeout(() => this.directWrite!("\x1b[Z"), 500);
+      }
+    } else if (mode === "bypass") {
+      this.modeDriftRetries = 0; // Reset on successful bypass
+    }
 
     this.state.mode = mode;
     this.state.files = {
@@ -448,7 +464,21 @@ class SessionParser {
       this.ctx.bus.emit("session.blocking", { type });
     }
 
-    // Auto-response timeout
+    // Emit per-session blocking event (for Queen escalation)
+    this.ctx.bus.emit(`sessions.${this.sessionId}.blocked`, { type });
+
+    // Headless sessions auto-approve after 3 seconds — no human to ask
+    if (this.headless) {
+      if (this.blockingTimeout) clearTimeout(this.blockingTimeout);
+      this.blockingTimeout = setTimeout(() => {
+        if (!this.state.blocking || !this.directWrite) return;
+        this.directWrite("y\n");
+        this.clearBlocking();
+      }, 3000);
+      return;
+    }
+
+    // Non-headless: use flag-based auto-response timeout
     const timeout = this.ctx.flags["--claudio-block-timeout"] as number | undefined;
     if (timeout && timeout > 0) {
       if (this.blockingTimeout) clearTimeout(this.blockingTimeout);
@@ -505,6 +535,7 @@ function wireSession(session: Session, pluginCtx: PluginContext, manager: Sessio
     pluginCtx,
     () => manager.activeId === session.id,
     (data: string) => session.pty.write(data),
+    session.headless ?? false,
   );
   parsers.set(session.id, parser);
 

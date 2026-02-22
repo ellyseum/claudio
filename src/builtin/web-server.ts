@@ -593,6 +593,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, pathname: st
         cwd: typeof body.cwd === "string" ? body.cwd : undefined,
         activate: body.activate === true,
         claudeArgs: claudeArgs.length > 0 ? claudeArgs : undefined,
+        headless: body.headless === true,
       });
       json(res, 201, { id: session.id, profile: session.profile });
     } catch (err: unknown) {
@@ -1058,6 +1059,22 @@ async function handleChat(
       pty.write(prompt);
       await new Promise(r => setTimeout(r, 200));
       pty.write("\r"); // Enter
+
+      // Verify delivery: watch for any PTY output (JSONL) after sending Enter.
+      // If nothing comes back, the \r didn't fire — retry up to 3 times.
+      const MAX_RETRIES = 3;
+      const RETRY_WAIT_MS = 1500;
+      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        const gotOutput = await new Promise<boolean>((resolve) => {
+          const onData = () => { cleanup(); resolve(true); };
+          const timer = setTimeout(() => { cleanup(); resolve(false); }, RETRY_WAIT_MS);
+          const cleanup = () => { pty.removeListener("data", onData); clearTimeout(timer); };
+          pty.once("data", onData);
+        });
+        if (gotOutput) break;
+        // No output — resend Enter
+        pty.write("\r");
+      }
     }
 
     // Fire-and-forget: return immediately after delivery
@@ -1609,9 +1626,9 @@ async function handleReload(
 // ── State file (MCP discovery) ────────────────────────────────────────
 
 function writeStateFile(port: number, profile: string, cwd: string): void {
-  const dir = path.join(homedir(), ".claudio");
+  const dir = path.join(homedir(), ".claudio", "instances");
   try { mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
-  stateFilePath = path.join(dir, "web-state.json");
+  stateFilePath = path.join(dir, `${process.pid}.json`);
   const state = {
     url: `http://localhost:${port}`,
     token,
@@ -1623,6 +1640,10 @@ function writeStateFile(port: number, profile: string, cwd: string): void {
     activeSession: manager?.activeId ?? null,
   };
   writeFileSync(stateFilePath, JSON.stringify(state, null, 2));
+
+  // Back-compat: also write legacy web-state.json (external tools may read it)
+  const legacyPath = path.join(homedir(), ".claudio", "web-state.json");
+  try { writeFileSync(legacyPath, JSON.stringify(state, null, 2)); } catch { /* best-effort */ }
 }
 
 function updateStateFileSessions(mgr: SessionManager): void {

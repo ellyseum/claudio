@@ -11,6 +11,7 @@
  */
 
 import { showToast } from "./tmux.js";
+import { log } from "./logger.js";
 
 export interface ConsoleOptions {
   verbose?: boolean;
@@ -40,6 +41,7 @@ function colorize(level: "debug" | "info" | "warn" | "error", text: string): str
 export const console = {
   debug(message: string): void {
     if (!options.verbose) return;
+    log("DEBUG", "console", message);
     const formatted = formatMessage("debug", message);
     if (process.stdout.isTTY) {
       showToast({ message: colorize("debug", formatted), durationMs: 2000 });
@@ -49,6 +51,7 @@ export const console = {
   },
 
   info(message: string): void {
+    log("INFO", "console", message);
     const formatted = formatMessage("info", message);
     if (process.stdout.isTTY) {
       showToast({ message: colorize("info", formatted), durationMs: 2000 });
@@ -58,6 +61,7 @@ export const console = {
   },
 
   warn(message: string): void {
+    log("WARN", "console", message);
     const formatted = formatMessage("warn", message);
     if (process.stdout.isTTY) {
       showToast({ message: colorize("warn", formatted), durationMs: 3000 });
@@ -67,6 +71,7 @@ export const console = {
   },
 
   error(message: string): void {
+    log("ERROR", "console", message);
     const formatted = formatMessage("error", message);
     if (process.stdout.isTTY) {
       showToast({ message: colorize("error", formatted), durationMs: 4000 });

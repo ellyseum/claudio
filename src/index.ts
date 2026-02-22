@@ -5,7 +5,7 @@ export { HookEngine, type Hook, type HookConfig } from "./hooks.js";
 export { loadConfig } from "./config.js";
 export { assembleMemory } from "./identity.js";
 export { console, setConsoleOptions } from "./console.js";
-export { resolveProfile, listProfiles, setDefaultProfile, injectBridgeHooks, profileToClaudeArgs, type Profile, type ProfilesConfig } from "./profiles.js";
+export { resolveProfile, listProfiles, setDefaultProfile, injectBridgeHooks, assembleSessionDir, teardownSessionDir, profileToClaudeArgs, type Profile, type ProfilesConfig, type ResolvedProfile } from "./profiles.js";
 export { HookRouter, generateBridgeScript, ensureBridgeScript, BRIDGE_SCRIPT_PATH, type HookRequest, type HookResponse, type BridgeHandler } from "./bridge.js";
 export {
   loadPluginsConfig, savePluginsConfig, resolvePlugins, toPluginDirArgs,

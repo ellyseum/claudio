@@ -19,7 +19,7 @@
  *   3. Error with instructions
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -46,14 +46,33 @@ function isPidAlive(pid: number): boolean {
 }
 
 function discover(): ClaudioConnection {
-  // 1. Explicit env vars (baked in by injectMcpConfig)
+  // 1. Explicit env vars (baked in by injectMcpConfig) — always wins
   const envUrl = process.env.CLAUDIO_URL;
   const envToken = process.env.CLAUDIO_TOKEN;
   if (envUrl && envToken) {
     return { url: envUrl, token: envToken };
   }
 
-  // 2. State file with PID liveness check
+  // 2. Per-instance files (sovereign instances)
+  const instanceDir = join(homedir(), ".claudio", "instances");
+  try {
+    const files = readdirSync(instanceDir).filter(f => f.endsWith(".json"));
+    for (const file of files) {
+      try {
+        const raw = readFileSync(join(instanceDir, file), "utf-8");
+        const state = JSON.parse(raw);
+        if (typeof state.url === "string" && typeof state.token === "string") {
+          if (typeof state.pid === "number" && !isPidAlive(state.pid)) {
+            try { unlinkSync(join(instanceDir, file)); } catch { /* ignore */ }
+            continue;
+          }
+          return { url: state.url, token: state.token };
+        }
+      } catch { continue; }
+    }
+  } catch { /* dir doesn't exist yet */ }
+
+  // 3. Legacy web-state.json (back-compat)
   const stateFile = join(homedir(), ".claudio", "web-state.json");
   try {
     const raw = readFileSync(stateFile, "utf-8");
@@ -70,7 +89,6 @@ function discover(): ClaudioConnection {
     }
   } catch (err: unknown) {
     if (err instanceof Error && err.message.includes("no longer running")) throw err;
-    // File doesn't exist or is malformed — fall through
   }
 
   throw new Error(

@@ -10,7 +10,10 @@ vi.mock("./profiles.js", () => ({
     clean: false,
     cwd: undefined,
     ralph: { prompt: `ralph-${name}` },
+    stripAuth: false,
   }),
+  assembleSessionDir: async () => "/tmp/test-sandbox",
+  teardownSessionDir: async () => {},
 }));
 
 vi.mock("./console.js", () => ({
@@ -184,8 +187,9 @@ describe("SessionManager", () => {
     await mgr.create("backup");
     const switchFn = vi.fn();
     mgr.on("session-switch", switchFn);
-    // Simulate main exiting
+    // Simulate main exiting (async handler needs a tick to complete)
     mgr.sessions.get("main")!.pty.emit("exit", 0);
+    await new Promise(r => setTimeout(r, 10));
     expect(mgr.activeId).toBe("backup");
   });
 
@@ -194,6 +198,7 @@ describe("SessionManager", () => {
     const fn = vi.fn();
     mgr.on("all-exited", fn);
     mgr.sessions.get("main")!.pty.emit("exit", 0);
+    await new Promise(r => setTimeout(r, 10));
     expect(fn).toHaveBeenCalledWith(0);
   });
 

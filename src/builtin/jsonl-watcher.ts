@@ -95,12 +95,13 @@ function cleanupSessionState(state: JsonlSessionState): void {
 
 /**
  * Find the most recently modified .jsonl in Claude's project directory.
- * Reuses the same slug derivation as auto-rename.ts.
+ * When configDir is provided (per-session sandbox), looks there instead of
+ * global ~/.claude/.
  */
-export function discoverJsonlPath(cwd: string): string | null {
-  // Claude Code's slug: replace ALL / with - (including leading, giving "-home-...")
+export function discoverJsonlPath(configDir: string | undefined, cwd: string): string | null {
   const slug = cwd.replace(/\//g, "-");
-  const dir = path.join(os.homedir(), ".claude", "projects", slug);
+  const base = configDir ?? path.join(os.homedir(), ".claude");
+  const dir = path.join(base, "projects", slug);
 
   try {
     const files = readdirSync(dir)
@@ -319,8 +320,10 @@ function wireSession(session: Session, pluginCtx: PluginContext): void {
   const state = createSessionState();
   sessionStates.set(session.id, state);
 
+  const configDir = session.env.CLAUDE_CONFIG_DIR;
+
   // Try to find the JSONL file immediately
-  const jsonlPath = discoverJsonlPath(session.cwd);
+  const jsonlPath = discoverJsonlPath(configDir, session.cwd);
   if (jsonlPath) {
     state.filePath = jsonlPath;
     startWatching(state, pluginCtx.bus);
@@ -336,7 +339,7 @@ function wireSession(session: Session, pluginCtx: PluginContext): void {
         return;
       }
 
-      const found = discoverJsonlPath(session.cwd);
+      const found = discoverJsonlPath(configDir, session.cwd);
       if (found) {
         if (state.pollTimer) clearInterval(state.pollTimer);
         state.pollTimer = null;

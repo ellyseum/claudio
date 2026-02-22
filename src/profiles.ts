@@ -1,16 +1,10 @@
-import { readFile, writeFile as fsWriteFile, mkdir, symlink, readdir, copyFile, unlink } from "node:fs/promises";
+import { readFile, writeFile as fsWriteFile, mkdir, symlink, readdir, copyFile, unlink, rm } from "node:fs/promises";
 import { existsSync, readFileSync, lstatSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
 /** Minimum env vars needed for a functional shell + Claude session */
 const CLEAN_DEFAULTS = ["PATH", "HOME", "TERM", "SHELL", "USER", "LANG", "LC_ALL"];
-
-/** Files to exclude from the profile symlink mirror when not using login auth */
-const AUTH_FILES = [".credentials.json"];
-
-/** Files that get COPIED (not symlinked) so claudio can modify them */
-const COPY_FILES = ["settings.json"];
 
 export interface Profile {
   /** Path to env file to source (supports ~ for home dir) */
@@ -41,6 +35,8 @@ export interface Profile {
   pluginFlags?: string[];
   /** Working directory for sessions using this profile */
   cwd?: string;
+  /** Headless mode: bypass permissions, block EnterPlanMode + AskUserQuestion, auto-approve blocks */
+  headless?: boolean;
 
   // Ralph loop defaults (CLI flags override these)
   ralph?: {
@@ -137,6 +133,10 @@ export interface ResolvedProfile {
   cwd?: string;
   /** Ralph loop defaults from profile (CLI flags override) */
   ralph: Profile["ralph"];
+  /** Whether to strip auth credentials from sandbox (true when envFile/noLogin set) */
+  stripAuth: boolean;
+  /** Headless mode from profile config */
+  headless: boolean;
 }
 
 /** Resolve a profile name (or the default) to env vars for the spawned process. */
@@ -180,64 +180,105 @@ export async function resolveProfile(name?: string, cleanOverride?: boolean): Pr
     Object.assign(env, profile.env);
   }
 
-  // Always assemble a config dir so we can inject bridge hooks into settings.json.
-  // Profiles with envFile/noLogin strip auth files; others include everything.
-  const stripLogin = profile.noLogin ?? !!profile.envFile;
-  const configDir = await assembleConfigDir(resolvedName, stripLogin);
-  env.CLAUDE_CONFIG_DIR = configDir;
-
+  const stripAuth = profile.noLogin ?? !!profile.envFile;
   const cwd = profile.cwd ? expandHome(profile.cwd) : undefined;
-  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile), cwd, ralph: profile.ralph };
+  return { env, clean: isClean, claudeArgs: profileToClaudeArgs(profile), cwd, ralph: profile.ralph, stripAuth, headless: profile.headless ?? false };
 }
 
 /**
- * Assemble a profile-specific Claude config dir by symlinking from ~/.claude/.
- * When stripAuth is true, excludes auth files (like .credentials.json) so API-key
- * profiles don't conflict. When false, includes everything.
- * Returns the path to the assembled config dir.
+ * Assemble a per-session Claude config sandbox at ~/.claude/.claudio/<sessionId>/.
+ *
+ * Each session gets an isolated directory so JONSLs never commingle across
+ * sessions sharing the same CWD. The sandbox symlinks most of ~/.claude/ (zero
+ * size), copies settings.json (for hook injection), and creates an empty
+ * projects/<slug>/ dir. Memory follows the brain surgery chain automatically.
+ *
+ * On hot-reload, the same sandbox is reused (isNew = false) — only settings.json
+ * is refreshed. The JSONL stays in place for deterministic resume.
  */
-async function assembleConfigDir(profileName: string, stripAuth = true): Promise<string> {
+export async function assembleSessionDir(
+  sessionId: string, cwd: string, stripAuth: boolean,
+): Promise<string> {
   const claudeDir = path.join(os.homedir(), ".claude");
-  const profileDir = path.join(CLAUDIO_HOME, "profiles", profileName);
+  const sessionDir = path.join(claudeDir, ".claudio", sessionId);
+  const isNew = !existsSync(sessionDir);
 
-  await mkdir(profileDir, { recursive: true });
+  await mkdir(sessionDir, { recursive: true });
 
-  const exclude = stripAuth ? new Set(AUTH_FILES) : new Set<string>();
-  const entries = await readdir(claudeDir);
+  if (isNew) {
+    // Symlink everything from ~/.claude/ except special entries
+    const skip = new Set(["projects", ".claudio", "settings.json", ".credentials.json", ".claude.json"]);
+    const entries = await readdir(claudeDir);
+    for (const entry of entries) {
+      if (skip.has(entry)) continue;
+      const target = path.join(claudeDir, entry);
+      const link = path.join(sessionDir, entry);
+      if (!existsSync(link)) await symlink(target, link);
+    }
 
-  const copy = new Set(COPY_FILES);
+    // Create projects/<slug>/ structure (empty — no JONSLs)
+    const slug = cwd.replace(/\//g, "-");
+    const projDir = path.join(sessionDir, "projects", slug);
+    await mkdir(projDir, { recursive: true });
 
-  // Symlink most files, re-copy COPY_FILES every session so upstream changes are picked up
-  for (const entry of entries) {
-    if (exclude.has(entry)) continue;
-    const link = path.join(profileDir, entry);
-    const target = path.join(claudeDir, entry);
+    // Symlink memory/ to global (follows brain surgery chain automatically)
+    const globalMemory = path.join(claudeDir, "projects", slug, "memory");
+    if (existsSync(globalMemory)) {
+      await symlink(globalMemory, path.join(projDir, "memory"));
+    }
 
-    if (copy.has(entry)) {
-      // Always re-copy from ~/.claude/ so edits to settings.json etc. are picked up
-      if (existsSync(link)) await unlink(link);
-      await copyFile(target, link);
-    } else {
-      // Symlinks: only create if missing
-      if (existsSync(link)) continue;
-      await symlink(target, link);
+    // Copy .credentials.json if not stripping auth
+    if (!stripAuth) {
+      const credSrc = path.join(claudeDir, ".credentials.json");
+      if (existsSync(credSrc)) await copyFile(credSrc, path.join(sessionDir, ".credentials.json"));
     }
   }
 
-  // Seed .claude.json with onboarding complete so Claude doesn't show the welcome wizard
-  const stateFile = path.join(profileDir, ".claude.json");
-  if (existsSync(stateFile)) {
-    const data = JSON.parse(readFileSync(stateFile, "utf-8"));
-    if (!data.hasCompletedOnboarding || !data.theme) {
-      data.hasCompletedOnboarding = true;
-      data.theme = data.theme ?? "dark";
-      await fsWriteFile(stateFile, JSON.stringify(data, null, 2));
-    }
-  } else {
-    await fsWriteFile(stateFile, JSON.stringify({ hasCompletedOnboarding: true, theme: "dark" }, null, 2));
+  // Always re-copy settings.json (picks up global changes, allows per-session hook injection)
+  const settingsSrc = path.join(claudeDir, "settings.json");
+  const settingsDst = path.join(sessionDir, "settings.json");
+  if (existsSync(settingsSrc)) {
+    if (existsSync(settingsDst)) await unlink(settingsDst);
+    await copyFile(settingsSrc, settingsDst);
   }
 
-  return profileDir;
+  // Seed .claude.json (onboarding + theme)
+  const stateFile = path.join(sessionDir, ".claude.json");
+  if (!existsSync(stateFile)) {
+    await fsWriteFile(stateFile, JSON.stringify({
+      hasCompletedOnboarding: true, theme: "dark",
+    }, null, 2));
+  }
+
+  return sessionDir;
+}
+
+/**
+ * Tear down a per-session sandbox. Copies JONSLs back to the global
+ * ~/.claude/projects/<slug>/ dir (good steward), then deletes the sandbox.
+ */
+export async function teardownSessionDir(sessionId: string, cwd: string): Promise<void> {
+  const claudeDir = path.join(os.homedir(), ".claude");
+  const sessionDir = path.join(claudeDir, ".claudio", sessionId);
+  if (!existsSync(sessionDir)) return;
+
+  // Copy JONSLs back to global (good steward)
+  const slug = cwd.replace(/\//g, "-");
+  const sandboxProj = path.join(sessionDir, "projects", slug);
+  const globalProj = path.join(claudeDir, "projects", slug);
+  await mkdir(globalProj, { recursive: true });
+
+  if (existsSync(sandboxProj)) {
+    for (const f of await readdir(sandboxProj)) {
+      if (!f.endsWith(".jsonl")) continue;
+      const src = path.join(sandboxProj, f);
+      if (lstatSync(src).isSymbolicLink()) continue;
+      await copyFile(src, path.join(globalProj, f));
+    }
+  }
+
+  // rm -rf sandbox
+  await rm(sessionDir, { recursive: true, force: true });
 }
 
 /** Hook events claudio registers for in Claude's hook system */
@@ -251,13 +292,16 @@ const CLAUDIO_HOOK_EVENTS = [
 ];
 
 /**
- * Inject claudio bridge hooks into Claude's global settings.json.
+ * Inject claudio bridge hooks into a settings.json file.
+ * When settingsDir is provided, writes to that directory's settings.json (sandbox).
+ * Falls back to ~/.claude/settings.json if no settingsDir given.
  * Uses the stable bridge script path — server discovery happens via $CLAUDIO_HOOK_URL env var.
  * When claudio isn't running, bridge.js exits 0 silently (no URL = allow).
- * Safe to leave in global settings permanently.
  */
-export async function injectBridgeHooks(_profileName: string, bridgeScriptPath: string): Promise<void> {
-  const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
+export async function injectBridgeHooks(bridgeScriptPath: string, settingsDir?: string): Promise<void> {
+  const settingsPath = settingsDir
+    ? path.join(settingsDir, "settings.json")
+    : path.join(os.homedir(), ".claude", "settings.json");
   if (!existsSync(settingsPath)) return;
 
   const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));

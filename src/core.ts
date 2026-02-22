@@ -1,5 +1,5 @@
-// v3: session cleanup + multi-session resume fix
-import { readFileSync } from "node:fs";
+// v4: supervisor reconnect test
+import { readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { stripAnsi } from "./ansi.js";
@@ -12,6 +12,8 @@ import { generateProfilePlugin } from "./plugin-gen.js";
 import { createEventBus } from "./event-bus.js";
 import { discoverBuiltins, sortPlugins, parsePluginFlags, composeHelp } from "./plugin-loader.js";
 import { console as claudioConsole, setConsoleOptions } from "./console.js";
+import { initLogger, log, closeLogger } from "./logger.js";
+import { generateName, isValidName } from "./names.js";
 import { SessionManager } from "./session.js";
 import type { ClaudioPlugin, PluginContext } from "./plugin-api.js";
 
@@ -26,33 +28,41 @@ interface DaemonInfo {
 
 /**
  * Check if an existing Claudio daemon is running.
- * Reads ~/.claudio/web-state.json, validates PID is alive and not self.
+ * Scans ~/.claudio/instances/*.json for live instances. Falls back to
+ * legacy ~/.claudio/web-state.json for back-compat.
  */
 function detectDaemon(): DaemonInfo | null {
+  // Try per-instance files first (sovereign instances)
+  const instanceDir = join(homedir(), ".claudio", "instances");
+  try {
+    const files = readdirSync(instanceDir).filter(f => f.endsWith(".json"));
+    for (const file of files) {
+      try {
+        const raw = readFileSync(join(instanceDir, file), "utf-8");
+        const state = JSON.parse(raw);
+        if (typeof state.url !== "string" || typeof state.token !== "string" || typeof state.pid !== "number") continue;
+        if (state.pid === process.pid) continue;
+        // Check if PID is alive
+        try { process.kill(state.pid, 0); } catch {
+          // Stale instance file — clean it up
+          try { unlinkSync(join(instanceDir, file)); } catch { /* ignore */ }
+          continue;
+        }
+        return { url: state.url, token: state.token, pid: state.pid, activeSession: state.activeSession ?? null };
+      } catch { continue; }
+    }
+  } catch { /* dir doesn't exist yet */ }
+
+  // Fall back to legacy web-state.json
   const stateFile = join(homedir(), ".claudio", "web-state.json");
   try {
     const raw = readFileSync(stateFile, "utf-8");
     const state = JSON.parse(raw);
-    if (typeof state.url !== "string" || typeof state.token !== "string" || typeof state.pid !== "number") {
-      return null;
-    }
-    // Don't attach to ourselves
+    if (typeof state.url !== "string" || typeof state.token !== "string" || typeof state.pid !== "number") return null;
     if (state.pid === process.pid) return null;
-    // Check if PID is alive
-    try {
-      process.kill(state.pid, 0);
-    } catch {
-      return null; // Process not running
-    }
-    return {
-      url: state.url,
-      token: state.token,
-      pid: state.pid,
-      activeSession: state.activeSession ?? null,
-    };
-  } catch {
-    return null;
-  }
+    try { process.kill(state.pid, 0); } catch { return null; }
+    return { url: state.url, token: state.token, pid: state.pid, activeSession: state.activeSession ?? null };
+  } catch { return null; }
 }
 
 async function main() {
@@ -97,11 +107,12 @@ async function main() {
   let configPath: string | undefined;
   let identity: string | undefined;
   let profile: string | undefined;
+  let instanceName: string | undefined;
   let clean = false;
   let noPlugins = false;
   let debug = false;
   let noSession = false;
-  let forceNew = false;
+  let forceNew = true;   // Instance sovereignty: each Claudio is independent by default (#70)
   let attachSession: string | true | false = false;
   const cliPluginDirs: string[] = [];
   const remaining: string[] = [];
@@ -119,9 +130,11 @@ async function main() {
     else if (a === "--claudio-no-session" || a === "--no-session") { noSession = true; }
     else if (a === "--claudio-debug") { debug = true; setConsoleOptions({ verbose: true }); }
     else if (a === "--claudio-plugin-dir" && args[i + 1]) { cliPluginDirs.push(args[++i]); }
+    else if (a === "--claudio-name" && args[i + 1]) { instanceName = args[++i]; }
     else if (a === "--claudio-new" || a === "--claudio-no-attach") { forceNew = true; }
     else if (a === "--claudio-attach") {
       // --claudio-attach [session-id] — next arg is session ID if it doesn't look like a flag
+      forceNew = false; // Opt-in to daemon attachment
       if (args[i + 1] && !args[i + 1].startsWith("--")) {
         attachSession = args[++i];
       } else {
@@ -135,6 +148,29 @@ async function main() {
   if (process.env.CLAUDIO_DAEMON === "1") {
     noSession = true;
   }
+
+  // --- Instance name (auto-generate or user-provided) ---
+  if (instanceName && !isValidName(instanceName)) {
+    console.error(`claudio: invalid instance name "${instanceName}" (alphanumeric, hyphens, underscores, max 31 chars)`);
+    process.exit(1);
+  }
+  if (!instanceName) instanceName = generateName();
+
+  // --- Init global logger (before anything heavy) ---
+  initLogger();
+  log("INFO", "core", `Claudio "${instanceName}" started (pid=${process.pid}, profile=${profile ?? "user"}, dev=${debug})`);
+
+  // --- Global error handlers ---
+  process.on("uncaughtException", (err) => {
+    log("FATAL", "core", `Uncaught exception: ${err.message}`);
+    claudioConsole.error(`Uncaught exception: ${err.message}`);
+    closeLogger();
+    process.exit(1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    log("ERROR", "core", `Unhandled rejection: ${msg}`);
+  });
 
   if (debug) claudioConsole.debug("Debug mode enabled");
 
@@ -183,6 +219,7 @@ async function main() {
   claudioConsole.debug(`Loaded ${plugins.length} plugins`);
   const bus = createEventBus();
   const profileName = profile ?? "user";
+  bus.set("instance.name", instanceName);
 
   // Restore hot-reload auto-continue data from snapshot → bus (before plugin init)
   if (hotReloadSnapshot?.autoContinueSessions?.length) {
@@ -260,15 +297,18 @@ async function main() {
   const config = await loadConfig(configPath);
   for (const hook of config.hooks) hookEngine.add(hook);
 
-  // Capture resume ID from Claude's output (shown on session start)
+  // Capture resume ID from Claude's output (shown on session start).
+  // Matches: "Resuming session abc123", "Resuming conversation: abc123",
+  // and the "⏳ Resuming session" + UUID pattern from newer Claude versions.
   hookEngine.add({
     name: "capture-resume-id",
-    pattern: /Resuming (?:session|conversation)[:\s]+(\S+)/i,
+    pattern: /[Rr]esum(?:ing|e)[^a-f0-9]*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/,
     handler: async (match) => {
-      // Strip ANSI escape codes that can leak from PTY output into the captured ID
       const resumeId = stripAnsi(match[1]).trim();
-      bus.set("session.resumeId", resumeId);
-      bus.emit("status");
+      if (resumeId.length === 36) {
+        bus.set("session.resumeId", resumeId);
+        bus.emit("status");
+      }
     },
   });
 
@@ -288,8 +328,9 @@ async function main() {
     // Falls back to active session ID if not available (backwards compat)
     const sessionId = req.sessionId || mgr?.activeId || "unknown";
 
+    const iName = bus.get("instance.name") as string | undefined;
     const lines: string[] = [
-      `Hola, soy Claudio. You are running inside a Claudio PTY wrapper.`,
+      `Hola, soy Claudio${iName ? ` ("${iName}")` : ""}. You are running inside a Claudio PTY wrapper.`,
       `Profile: "${profileName}"`,
     ];
 
@@ -369,8 +410,17 @@ async function main() {
     const flags = perPlugin.get(p.name) ?? {};
     const pCtx: PluginContext = { ...pluginCtx, flags };
     pluginContexts.set(p.name, pCtx);
-    if (p.init) await p.init(pCtx);
+    if (p.init) {
+      try {
+        await p.init(pCtx);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "unknown";
+        log("ERROR", "plugin", `Plugin "${p.name}" init failed: ${msg}`);
+        claudioConsole.error(`Plugin "${p.name}" init failed: ${msg}`);
+      }
+    }
   }
+  log("DEBUG", "plugin", `Loaded ${plugins.length} plugins: [${plugins.map(p => p.name).join(", ")}]`);
 
   // --- Build keybinding map from all plugins ---
   const keybindingMap = new Map<string, () => void>();
@@ -493,6 +543,7 @@ async function main() {
       }
     } catch { /* swallow — we're exiting anyway */ }
 
+    closeLogger();
     clearTimeout(safetyTimer);
     process.exit(code);
   }
@@ -553,13 +604,18 @@ async function main() {
       return;
     }
 
+    // Hot-reload kills old sessions then creates new ones. During the
+    // kill→create gap, session count drops to 0 and this handler fires.
+    // Do NOT exit — hot-reload will create the replacement session momentarily.
+    if (bus.get("hot-reload.active")) {
+      claudioConsole.debug("all-exited suppressed — hot-reload active");
+      return;
+    }
+
     // Check if the exiting session was killed by Claudio (not a natural exit).
     // Only check the active session (the one that triggered all-exited).
-    // Skip if hot-reload is actively replacing sessions — it kills the old
-    // session (manualKill=true) then creates a new one. Without this guard,
-    // the terminal activates in the gap and steals focus from the new session.
     const exitingSession = manager.active;
-    if (exitingSession?.manualKill && !bus.get("hot-reload.active")) {
+    if (exitingSession?.manualKill) {
       claudioConsole.info("Session killed. Entering terminal mode. Ctrl+X to exit Claudio.");
       bus.emit("terminal.enter");
       return;
@@ -577,6 +633,7 @@ async function main() {
       await plugins[i].destroy?.();
     }
 
+    closeLogger();
     clearTimeout(safetyTimer);
     process.exit(code);
   });

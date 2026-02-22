@@ -12,8 +12,9 @@
 
 import { EventEmitter } from "node:events";
 import { ClaudeIO } from "./pty.js";
-import { resolveProfile } from "./profiles.js";
+import { resolveProfile, assembleSessionDir, teardownSessionDir } from "./profiles.js";
 import { console as claudioConsole } from "./console.js";
+import { log } from "./logger.js";
 import type { EventBus } from "./event-bus.js";
 
 export interface Session {
@@ -30,6 +31,8 @@ export interface Session {
   exitCode?: number;
   /** Set when session was killed via manager.kill() (not natural exit) */
   manualKill?: boolean;
+  /** Headless mode: bypass permissions, auto-approve blocks, recover mode drift */
+  headless?: boolean;
 }
 
 export interface SessionInfo {
@@ -47,6 +50,8 @@ export interface CreateSessionOptions {
   claudeArgs?: string[];
   activate?: boolean;
   cleanOverride?: boolean;
+  /** Run in headless mode: bypass permissions, block EnterPlanMode + AskUserQuestion */
+  headless?: boolean;
 }
 
 export interface SessionManagerOptions {
@@ -122,11 +127,25 @@ export class SessionManager extends EventEmitter {
       CLAUDIO_SESSION_ID: id,
     };
 
+    const isHeadless = opts?.headless ?? resolved.headless ?? false;
+
     const args = [
       ...resolved.claudeArgs,
       ...this.sharedPluginArgs,
       ...(opts?.claudeArgs ?? []),
     ];
+
+    // Headless mode: bypass permissions + block interactive tools
+    if (isHeadless) {
+      if (!args.includes("--dangerously-skip-permissions")) {
+        args.push("--dangerously-skip-permissions");
+      }
+      // Prevent plan mode entry and user questions — both stall headless sessions
+      const disallowIdx = args.indexOf("--disallowedTools");
+      if (disallowIdx === -1) {
+        args.push("--disallowedTools", "EnterPlanMode AskUserQuestion");
+      }
+    }
 
     // Inject --mcp-config for Claudio MCP server (resolved values, no env var expansion)
     if (hookUrl && hookToken) {
@@ -144,6 +163,10 @@ export class SessionManager extends EventEmitter {
 
     const sessionCwd = opts?.cwd ?? resolved.cwd ?? this.cwd;
 
+    // Create per-session sandbox AFTER cwd is known
+    const configDir = await assembleSessionDir(id, sessionCwd, resolved.stripAuth);
+    env.CLAUDE_CONFIG_DIR = configDir;
+
     const pty = new ClaudeIO({
       args,
       cwd: sessionCwd,
@@ -160,6 +183,7 @@ export class SessionManager extends EventEmitter {
       env,
       state: new Map(),
       scrollback: [],
+      headless: isHeadless,
     };
 
     // Store ralph config for this session's profile
@@ -181,8 +205,17 @@ export class SessionManager extends EventEmitter {
     });
 
     // Wire PTY exit
-    pty.on("exit", (code: number) => {
+    pty.on("exit", async (code: number) => {
       session.exitCode = code;
+      log("INFO", "session", `Session "${id}" exited (code=${code}, manualKill=${!!session.manualKill})`);
+
+      // Teardown sandbox on natural exit (not hot-reload kill)
+      if (!session.manualKill && env.CLAUDE_CONFIG_DIR) {
+        try {
+          await teardownSessionDir(id, sessionCwd);
+        } catch { /* non-fatal */ }
+      }
+
       this.emit("session-exit", { id, code });
 
       if (this._activeId === id) {
@@ -214,6 +247,7 @@ export class SessionManager extends EventEmitter {
       this.bus.set("pty.pid", pty.pid);
     }
 
+    log("INFO", "session", `Created "${id}" (profile=${profileName}, cwd=${sessionCwd}, headless=${isHeadless})`);
     this.emit("session-created", session);
 
     return session;
@@ -251,6 +285,7 @@ export class SessionManager extends EventEmitter {
     const session = this.sessions.get(id);
     if (!session) return;
     if (session.exitCode === undefined) {
+      log("INFO", "session", `Killing session "${id}"`);
       session.manualKill = true;
       session.pty.kill("SIGTERM");
     }

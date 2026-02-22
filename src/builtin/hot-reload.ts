@@ -8,16 +8,18 @@
  * Gated by --dev flag. Does nothing without it.
  */
 
-import { watch, readFileSync, readdirSync, statSync, appendFileSync, type FSWatcher } from "node:fs";
+import { watch, readFileSync, readdirSync, statSync, appendFileSync, existsSync, type FSWatcher } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // ── Debug file logger (survives Layer C restarts) ───────────
 const HR_LOG = "/tmp/claudio-hot-reload.log";
+import { log } from "../logger.js";
 function hrLog(msg: string): void {
   const ts = new Date().toISOString();
   try { appendFileSync(HR_LOG, `[${ts}] ${msg}\n`); } catch { /* ignore */ }
+  log("DEBUG", "hot-reload", msg);
 }
 import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
 import type { SessionManager } from "../session.js";
@@ -132,6 +134,9 @@ let webOnly = false;
 let noSelf = false;
 let reloading = false;
 
+/** Pending auto-continue cancel callbacks, keyed by session ID. */
+const pendingAutoContinues = new Map<string, () => void>();
+
 // Debounce state
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingLevel: ReloadLevel | null = null;
@@ -191,34 +196,29 @@ async function triggerSessionReload(): Promise<void> {
     const session = manager.sessions.get(info.id);
     if (!session) continue;
 
-    // Get resume ID: bus first, then session map file as fallback.
-    // The bus capture-resume-id hook often doesn't fire (Claude's PTY output
-    // may not match the regex), so the session map is the reliable source.
     const isActive = info.id === manager.activeId;
-    let resumeId = isActive
-      ? (ctx.bus.get("session.resumeId") as string | undefined)
-      : (session.state.get("session.resumeId") as string | undefined);
-    const resumeIdSource = resumeId ? (isActive ? "bus(active)" : "bus(session)") : "none";
-    hrLog(`Layer B: "${info.id}" resumeId=${resumeId?.slice(0, 8) ?? "null"} (from: ${resumeIdSource}), isActive=${isActive}, profile=${session.profile}`);
 
-    // Fallback 1: read from session map file (persisted by auto-rename plugin)
-    if (!resumeId) {
+    // Resume ID: read the ONE .jsonl in the session's sandbox.
+    // Per-session sandbox isolation means there's exactly 0 or 1 JSONL file.
+    // No bus fallback, no session-map guessing — deterministic.
+    let resumeId: string | undefined;
+    const configDir = session.env.CLAUDE_CONFIG_DIR;
+    if (configDir) {
+      const slug = session.cwd.replace(/\//g, "-");
+      const projDir = path.join(configDir, "projects", slug);
       try {
-        const { getByProfile } = await import("./auto-rename.js");
-        const entry = getByProfile(session.profile);
-        hrLog(`Layer B: "${info.id}" auto-rename lookup: entry=${entry ? JSON.stringify({ resumeId: entry.entry.resumeId?.slice(0, 8), mapName: entry.name }) : "null"}`);
-        if (entry?.entry.resumeId) {
-          resumeId = entry.entry.resumeId;
-          claudioConsole.info(`[hot-reload] Got resume ID from session map for "${info.id}": ${resumeId.slice(0, 8)}...`);
+        const jsonls = readdirSync(projDir)
+          .filter(f => f.endsWith(".jsonl") && !f.startsWith("."));
+        if (jsonls.length === 1) {
+          resumeId = jsonls[0].replace(/\.jsonl$/, "");
         }
-      } catch (e) {
-        hrLog(`Layer B: "${info.id}" auto-rename import failed: ${e instanceof Error ? e.message : "unknown"}`);
+        hrLog(`Layer B: "${info.id}" sandbox JSONL discovery: ${jsonls.length} files, resumeId=${resumeId?.slice(0, 8) ?? "null"}`);
+      } catch {
+        hrLog(`Layer B: "${info.id}" sandbox projDir not found: ${projDir}`);
       }
+    } else {
+      hrLog(`Layer B: "${info.id}" no CLAUDE_CONFIG_DIR — starting fresh`);
     }
-
-    // No further fallbacks. Guessing the wrong session (e.g. most recent JSONL)
-    // is worse than not resuming — it attaches to someone else's conversation,
-    // causes max-listener warnings, and confuses the user.
 
     try {
       // Kill
@@ -252,12 +252,12 @@ async function triggerSessionReload(): Promise<void> {
       manager.remove(info.id);
 
       // Clear stale bus state from old session — new parser starts fresh
-      // but won't publish until it sees parseable glyphs. Without this,
-      // isIdle() reads the old session's activity and thinks we're busy.
+      // but won't publish until it sees parseable glyphs. Set to undefined
+      // so isIdle() knows "parser not ready" vs "parser says idle" (null/false).
       if (isActive) {
-        ctx.bus.set("session.activity", null);
-        ctx.bus.set("session.blocking", false);
-        ctx.bus.set("session.blockingType", "none");
+        ctx.bus.set("session.activity", undefined);
+        ctx.bus.set("session.blocking", undefined);
+        ctx.bus.set("session.blockingType", undefined);
       }
       ctx.bus.set(`sessions.${info.id}.state`, undefined);
 
@@ -349,11 +349,21 @@ function scheduleAutoContinue(
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let fired = false;
 
+  // Register for user-input cancellation
+  pendingAutoContinues.set(sessionId, () => {
+    if (fired) return;
+    fired = true; // prevent fire() from running
+    hrLog(`CANCELLED auto-continue for "${sessionId}" — user input detected`);
+    claudioConsole.info(`[hot-reload] Auto-continue cancelled for "${sessionId}" — user is typing`);
+    cleanup();
+  });
+
   const cleanup = () => {
     if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
     if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     pluginCtx.bus.off("session", onSessionEvent);
+    pendingAutoContinues.delete(sessionId);
   };
 
   const fire = () => {
@@ -395,6 +405,14 @@ function scheduleAutoContinue(
     if (isActive) {
       const activity = pluginCtx.bus.get("session.activity");
       const blocking = pluginCtx.bus.get("session.blocking");
+      // Parser hasn't published yet — state is unknown, not idle.
+      // undefined means "no data", null means "parser says no activity".
+      if (activity === undefined && blocking === undefined) {
+        if (idleCheckCount <= 5 || idleCheckCount % 5 === 0) {
+          hrLog(`isIdle(#${idleCheckCount}) for "${sessionId}": parser not ready (both undefined) → false`);
+        }
+        return false;
+      }
       const result = activity == null && !blocking;
       if (idleCheckCount <= 5 || idleCheckCount % 5 === 0) {
         hrLog(`isIdle(#${idleCheckCount}) for "${sessionId}": activity=${JSON.stringify(activity)}, blocking=${blocking} → ${result}`);
@@ -403,9 +421,15 @@ function scheduleAutoContinue(
     }
     // Background session: check per-session state
     const state = pluginCtx.bus.get(`sessions.${sessionId}.state`) as Record<string, unknown> | undefined;
-    const result = state?.activity == null && !state?.blocking;
+    if (!state) {
+      if (idleCheckCount <= 5 || idleCheckCount % 5 === 0) {
+        hrLog(`isIdle(#${idleCheckCount}) bg "${sessionId}": no state published → false`);
+      }
+      return false;
+    }
+    const result = state.activity == null && !state.blocking;
     if (idleCheckCount <= 5 || idleCheckCount % 5 === 0) {
-      hrLog(`isIdle(#${idleCheckCount}) bg "${sessionId}": activity=${JSON.stringify(state?.activity)}, blocking=${state?.blocking} → ${result}`);
+      hrLog(`isIdle(#${idleCheckCount}) bg "${sessionId}": activity=${JSON.stringify(state.activity)}, blocking=${state.blocking} → ${result}`);
     }
     return result;
   };
@@ -723,11 +747,25 @@ const plugin: ClaudioPlugin = {
     }
   },
 
+  onStdin(data: string): string | null {
+    // Any user keystroke cancels pending auto-continue for the active session
+    if (pendingAutoContinues.size > 0 && ctx) {
+      const manager = ctx.bus.get("sessions.manager") as SessionManager | undefined;
+      const activeId = manager?.activeId;
+      if (activeId) {
+        const cancel = pendingAutoContinues.get(activeId);
+        if (cancel) cancel();
+      }
+    }
+    return data; // pass through unchanged
+  },
+
   async destroy() {
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (watcher) { watcher.close(); watcher = null; }
     hashCache.clear();
     pendingChangedFiles.clear();
+    pendingAutoContinues.clear();
     ctx = null;
   },
 };

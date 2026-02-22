@@ -271,7 +271,7 @@ function createToolHandler(claudioFetch: ReturnType<typeof createFetcher>) {
           case "create": {
             const result = await claudioFetch("/api/sessions", {
               method: "POST",
-              body: { id: args.id, profile: args.profile, cwd: args.cwd, activate: false },
+              body: { id: args.id, profile: args.profile, cwd: args.cwd, activate: false, headless: args.headless },
             });
             return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
           }

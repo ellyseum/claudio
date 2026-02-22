@@ -204,6 +204,7 @@ Options (--io-* shorthand, --claudio-* also works):
       --io-hooks <path>          Load hook config from file
       --io-no-plugins            Don't inject any local plugins
       --io-plugin-dir <path>     Add a plugin dir for this session only
+      --io-name <name>           Name this instance (default: auto-generated, e.g. "goofy-sturgeon")
       --io-debug                 Log all bridge hook events to ~/.claudio/debug.log
 
   --set-default <name>    Set the default profile
