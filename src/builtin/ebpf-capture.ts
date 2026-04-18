@@ -15,6 +15,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { ClaudioPlugin, PluginContext } from "../plugin-api.js";
@@ -48,7 +49,7 @@ function findMonitor(): string | null {
   const candidates = [
     join(process.cwd(), "carapace", "ebpf", "ssl-monitor.js"),
     resolve(join(import.meta.url.replace("file://", ""), "..", "..", "..", "..", "honeybee", "carapace", "ebpf", "ssl-monitor.js")),
-    "/home/jocel/projects/honeybee/carapace/ebpf/ssl-monitor.js",
+    join(homedir(), "projects", "honeybee", "carapace", "ebpf", "ssl-monitor.js"),
   ];
 
   for (const path of candidates) {

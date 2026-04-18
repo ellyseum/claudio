@@ -23,11 +23,11 @@ export interface GcpSecrets {
 
 /** Load Twilio creds from env or ~/.secrets/twilio.env */
 export function loadTwilioSecrets(): TwilioSecrets | null {
-  // Try env vars first
+  // Try env vars first (CLAUDIO_DEFAULT_CALL_NUMBER preferred; legacy JOCELYN_PHONE_NUMBER as fallback)
   const sid = process.env.TWILIO_ACCOUNT_SID;
   const token = process.env.TWILIO_AUTH_TOKEN;
   const from = process.env.TWILIO_PHONE_NUMBER;
-  const to = process.env.JOCELYN_PHONE_NUMBER;
+  const to = process.env.CLAUDIO_DEFAULT_CALL_NUMBER || process.env.JOCELYN_PHONE_NUMBER;
 
   if (sid && token && from && to) {
     return { accountSid: sid, authToken: token, phoneNumber: from, defaultTo: to };
@@ -43,7 +43,7 @@ export function loadTwilioSecrets(): TwilioSecrets | null {
     const aSid = vars.TWILIO_ACCOUNT_SID;
     const aToken = vars.TWILIO_AUTH_TOKEN;
     const aFrom = vars.TWILIO_PHONE_NUMBER;
-    const aTo = vars.JOCELYN_PHONE_NUMBER;
+    const aTo = vars.CLAUDIO_DEFAULT_CALL_NUMBER || vars.JOCELYN_PHONE_NUMBER;
 
     if (!aSid || !aToken || !aFrom || !aTo) return null;
     return { accountSid: aSid, authToken: aToken, phoneNumber: aFrom, defaultTo: aTo };

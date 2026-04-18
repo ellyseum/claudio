@@ -19,6 +19,7 @@ describe("loadTwilioSecrets", () => {
     delete process.env.TWILIO_ACCOUNT_SID;
     delete process.env.TWILIO_AUTH_TOKEN;
     delete process.env.TWILIO_PHONE_NUMBER;
+    delete process.env.CLAUDIO_DEFAULT_CALL_NUMBER;
     delete process.env.JOCELYN_PHONE_NUMBER;
   });
 
@@ -35,7 +36,7 @@ describe("loadTwilioSecrets", () => {
     process.env.TWILIO_ACCOUNT_SID = "ACtest";
     process.env.TWILIO_AUTH_TOKEN = "tok123";
     process.env.TWILIO_PHONE_NUMBER = "+15559999999";
-    process.env.JOCELYN_PHONE_NUMBER = "+15551234567";
+    process.env.CLAUDIO_DEFAULT_CALL_NUMBER = "+15551234567";
 
     const result = loadTwilioSecrets();
     expect(result).toEqual({
@@ -52,7 +53,7 @@ describe("loadTwilioSecrets", () => {
 
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(
-      'TWILIO_ACCOUNT_SID=ACfile\nTWILIO_AUTH_TOKEN=tokfile\nTWILIO_PHONE_NUMBER=+15550001111\nJOCELYN_PHONE_NUMBER=+15550002222\n',
+      'TWILIO_ACCOUNT_SID=ACfile\nTWILIO_AUTH_TOKEN=tokfile\nTWILIO_PHONE_NUMBER=+15550001111\nCLAUDIO_DEFAULT_CALL_NUMBER=+15550002222\n',
     );
 
     const result = loadTwilioSecrets();
@@ -67,7 +68,7 @@ describe("loadTwilioSecrets", () => {
   it("handles quoted values in env file", () => {
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(
-      'TWILIO_ACCOUNT_SID="ACquoted"\nTWILIO_AUTH_TOKEN=\'tokquoted\'\nTWILIO_PHONE_NUMBER=+15550001111\nJOCELYN_PHONE_NUMBER=+15550002222\n',
+      'TWILIO_ACCOUNT_SID="ACquoted"\nTWILIO_AUTH_TOKEN=\'tokquoted\'\nTWILIO_PHONE_NUMBER=+15550001111\nCLAUDIO_DEFAULT_CALL_NUMBER=+15550002222\n',
     );
 
     const result = loadTwilioSecrets();
@@ -78,7 +79,7 @@ describe("loadTwilioSecrets", () => {
   it("skips comments and blank lines", () => {
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(
-      '# Twilio config\n\nTWILIO_ACCOUNT_SID=ACskip\nTWILIO_AUTH_TOKEN=tokskip\nTWILIO_PHONE_NUMBER=+15550001111\nJOCELYN_PHONE_NUMBER=+15550002222\n',
+      '# Twilio config\n\nTWILIO_ACCOUNT_SID=ACskip\nTWILIO_AUTH_TOKEN=tokskip\nTWILIO_PHONE_NUMBER=+15550001111\nCLAUDIO_DEFAULT_CALL_NUMBER=+15550002222\n',
     );
 
     const result = loadTwilioSecrets();
@@ -90,6 +91,27 @@ describe("loadTwilioSecrets", () => {
     vi.mocked(readFileSync).mockReturnValue("TWILIO_ACCOUNT_SID=AConly\n");
 
     expect(loadTwilioSecrets()).toBeNull();
+  });
+
+  it("accepts legacy JOCELYN_PHONE_NUMBER env var as fallback", () => {
+    process.env.TWILIO_ACCOUNT_SID = "ACtest";
+    process.env.TWILIO_AUTH_TOKEN = "tok123";
+    process.env.TWILIO_PHONE_NUMBER = "+15559999999";
+    process.env.JOCELYN_PHONE_NUMBER = "+15551234567";
+
+    const result = loadTwilioSecrets();
+    expect(result?.defaultTo).toBe("+15551234567");
+  });
+
+  it("CLAUDIO_DEFAULT_CALL_NUMBER takes precedence over legacy JOCELYN_PHONE_NUMBER", () => {
+    process.env.TWILIO_ACCOUNT_SID = "ACtest";
+    process.env.TWILIO_AUTH_TOKEN = "tok123";
+    process.env.TWILIO_PHONE_NUMBER = "+15559999999";
+    process.env.CLAUDIO_DEFAULT_CALL_NUMBER = "+15551111111";
+    process.env.JOCELYN_PHONE_NUMBER = "+15552222222";
+
+    const result = loadTwilioSecrets();
+    expect(result?.defaultTo).toBe("+15551111111");
   });
 });
 

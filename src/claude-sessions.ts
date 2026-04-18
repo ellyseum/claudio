@@ -25,7 +25,7 @@ export interface ClaudeSessionInfo {
 
 /**
  * Convert an absolute project path to Claude's directory name format.
- * /home/jocel/projects/honeybee → -home-jocel-projects-honeybee
+ * /home/user/projects/honeybee → -home-user-projects-honeybee
  */
 function projectPathToDir(projectCwd: string): string {
   return projectCwd.replace(/\//g, "-").replace(/^-/, "-");

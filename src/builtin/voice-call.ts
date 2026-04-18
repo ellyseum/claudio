@@ -54,12 +54,12 @@ const plugin: ClaudioPlugin = {
 
   subcommands: {
     call: {
-      description: "Call Jocelyn (or a phone number) for a voice conversation",
+      description: "Start a voice conversation by calling a phone number",
       usage: "  claudio call [number]           Call for voice conversation",
       async handler(args, pluginCtx) {
         const to = args[0] || defaultTo;
         if (!to) {
-          console.error("[voice] No phone number provided and JOCELYN_PHONE_NUMBER not set");
+          console.error("[voice] No phone number provided (set CLAUDIO_DEFAULT_CALL_NUMBER env var or pass a number)");
           return;
         }
         // Emit call request on bus — init handler picks it up
@@ -103,7 +103,7 @@ const plugin: ClaudioPlugin = {
       const gcpSecrets = secretsMod.loadGcpSecrets();
 
       if (!twilioSecrets) {
-        console.error("[voice] Twilio secrets not found. Create ~/.secrets/twilio.env with TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER, JOCELYN_PHONE_NUMBER");
+        console.error("[voice] Twilio secrets not found. Create ~/.secrets/twilio.env with TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER, CLAUDIO_DEFAULT_CALL_NUMBER");
         return;
       }
       if (!gcpSecrets) {
@@ -125,7 +125,9 @@ const plugin: ClaudioPlugin = {
       // Start ngrok tunnel (web server port from bus)
       const webUrl = pluginCtx.bus.get("web.url") as string | undefined;
       const webPort = webUrl ? parseInt(new URL(webUrl).port, 10) : 3100;
-      const ngrokDomain = process.env.NGROK_DOMAIN || "ngrok.ellyseum.dev";
+      // Optional — paid ngrok accounts can pin a subdomain via NGROK_DOMAIN.
+      // If unset, ngrok assigns a random URL per session.
+      const ngrokDomain = process.env.NGROK_DOMAIN;
       tunnel = new NgrokTunnel(webPort, ngrokDomain);
 
       try {
@@ -380,7 +382,7 @@ function sendToClaudeSession(sessionId: string, text: string): void {
     return;
   }
 
-  const prompt = `<voice-call>\nJocelyn said on the phone: "${text}"\n\nYou are on a live phone call. Use the mcp__claudio__speak tool to respond. Keep it short and natural (1-3 sentences). Do NOT just type text — you MUST call the speak tool for her to hear you.\n</voice-call>`;
+  const prompt = `<voice-call>\nThe user said on the phone: "${text}"\n\nYou are on a live phone call. Use the mcp__claudio__speak tool to respond. Keep it short and natural (1-3 sentences). Do NOT just type text — you MUST call the speak tool for them to hear you.\n</voice-call>`;
 
   console.error(`[voice:pty] writing prompt to PTY (${prompt.length} chars)`);
   // Write directly to PTY: Ctrl+U (clear line), prompt, Enter

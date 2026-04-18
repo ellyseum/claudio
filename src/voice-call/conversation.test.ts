@@ -159,13 +159,13 @@ describe("ConversationManager", () => {
     expect(mgr.state).toBe("processing");
 
     // Claude responds
-    bus.emit("voice.response.test-session", { text: "Hey Jocelyn!" });
+    bus.emit("voice.response.test-session", { text: "Hey there!" });
 
     // Wait for async TTS
     await vi.advanceTimersByTimeAsync(100);
 
     expect(mgr.state).toBe("speaking");
-    expect(tts.synthesize).toHaveBeenCalledWith("Hey Jocelyn!", { voice: undefined });
+    expect(tts.synthesize).toHaveBeenCalledWith("Hey there!", { voice: undefined });
     expect(mediaHandler.sendAudio).toHaveBeenCalled();
   });
 
@@ -238,9 +238,9 @@ describe("ConversationManager", () => {
     const mgr = new ConversationManager({ bus, ttsProvider: tts });
     mgr.start(mediaHandler as never, createCallSession());
 
-    await mgr.speakGreeting("Hello Jocelyn!");
+    await mgr.speakGreeting("Hello there!");
 
-    expect(tts.synthesize).toHaveBeenCalledWith("Hello Jocelyn!", { voice: undefined });
+    expect(tts.synthesize).toHaveBeenCalledWith("Hello there!", { voice: undefined });
     expect(mediaHandler.sendAudio).toHaveBeenCalled();
     expect(mgr.state).toBe("speaking");
   });

@@ -162,9 +162,9 @@ const TOOLS = [
   {
     name: "call",
     description:
-      "Call Jocelyn on the phone for a live voice conversation. " +
+      "Make an outbound phone call for a live voice conversation. " +
       "Use when you need real-time voice input, want to ask a question, " +
-      "or need to notify her about something important. " +
+      "or need to notify the user about something important. " +
       "Requires --voice-call flag on Claudio daemon.",
     inputSchema: {
       type: "object" as const,
@@ -175,7 +175,7 @@ const TOOLS = [
         },
         to: {
           type: "string",
-          description: "Phone number to call (default: Jocelyn's number from config)",
+          description: "Phone number to call (default: configured number from secrets)",
         },
         session: {
           type: "string",
@@ -365,7 +365,7 @@ function createToolHandler(claudioFetch: ReturnType<typeof createFetcher>) {
               session: typeof args.session === "string" ? args.session : undefined,
             },
           });
-          return { content: [{ type: "text" as const, text: "Call initiated. You'll hear Jocelyn's responses via voice.transcript events on the bus." }] };
+          return { content: [{ type: "text" as const, text: "Call initiated. You'll hear the other party's responses via voice.transcript events on the bus." }] };
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : "Call failed";
           return { isError: true, content: [{ type: "text" as const, text: `Failed to initiate call: ${msg}` }] };
