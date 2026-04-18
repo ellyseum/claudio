@@ -2,108 +2,98 @@
 
 ## What Is Claudio
 
-Node.js PTY wrapper for Claude Code. Spawns `claude` over `node-pty`, transparent I/O passthrough, regex-based hook engine, identity-based memory firewall. npm package: `claudio`. CLI command: `claudio`.
+A Node.js PTY wrapper for Claude Code. Sits outside Claude's sandbox and wraps the CLI in a real `node-pty` child, so Claude sees a normal terminal — but Claudio owns the I/O stream, a plugin runtime, an event bus, a web UI (HTTP + WS + MCP), daemon mode, identity-based memory isolation, and layered hot-reload.
 
-**The concept**: Claudio sits OUTSIDE Claude's sandbox. Plugins/hooks/CLAUDE.md run inside Anthropic's ecosystem. Claudio wraps the whole thing — controls what Claude sees (input) and what comes out (output). Claude is the TV, Claudio is the remote.
+Conceptually: a three-level supervisor stack. `cli.ts` is a thin shell that forks `core.ts` (the reloadable engine) that runs N `claude` PTY children via `SessionManager`. 20 builtin plugins coordinate through a flat event bus.
 
-**Personality**: Claude's cooler Spanish cousin. When wrapping a session, Claudio can introduce himself, present the projects he manages, and offer cross-project coordination.
+## Current Status
+
+- **Version**: 0.1.0 (pre-release, not yet published to npm)
+- **Repo**: `ellyseum/claudio` on GitHub (**private**)
+- **Commits on main**: 17
+- **Build**: passing (`pnpm run build` → `dist/` + vite → `dist/web/`)
+- **Tests**: 558 vitest tests pass across 43 files; web UI has its own vitest suite under `src/web-ui/__tests__/`
+- **Brain surgery**: active — the project's Claude Code auto-memory dir under `~/.claude/projects/` is symlinked to `.context/memory/` in this repo
 
 ## Core Architecture
 
-- `src/pty.ts` — ClaudeIO class wrapping node-pty. Spawn, write, resize, kill, exit handling.
-- `src/hooks.ts` — HookEngine with regex pattern matching on output stream. Features: stdin injection via `write` callback, `suppress` (hide matched output), `once` (auto-remove after first match), rolling 8KB buffer for multi-chunk patterns.
-- `src/identity.ts` — `assembleMemory()` builds filtered memory view per identity. Reads `.identities.json`, symlinks visible namespace dirs into `_active/`.
-- `src/config.ts` — Loads hook configs from `claudeio.config.mjs` (or `.claudeio.mjs`). Supports default export as array, function, or `{hooks: [...]}`.
-- `src/cli.ts` — Entry point. Flags: `--as <identity>`, `--hooks <path>`. All other args passed through to claude. Wires stdin→PTY→hooks→stdout. Handles raw mode, resize, signals.
-- `src/index.ts` — Public API exports for programmatic use.
-
-## Identity / Memory Firewall
-
-Memory layout in `.context/memory/`:
 ```
-MEMORY.md              ← shared root, always visible
-.identities.json       ← maps identity → visible namespaces
-shared/                ← visible to all identities
-claude/                ← only identity=claude (or those whose "sees" includes "claude")
-claudio/               ← only identity=claudio
-_active/               ← assembled view (symlinks only), brain-surgery points here
+Ring 1: cli.ts — thin supervisor (owns terminal FD, never exits during reloads)
+        └── respawns core.js on exit code 100 (Layer C hot reload)
+
+Ring 2: core.ts — the engine
+        ├── EventBus (flat key/value + pub/sub)
+        ├── HookEngine (regex on PTY output, 8KB rolling buffer)
+        ├── HookRouter (Claude Code lifecycle hooks via HTTP)
+        ├── 20 plugins (topo-sorted by priority + after/before)
+        └── SessionManager
+            └── N PTY children, each a `claude` CLI with its own sandbox at ~/.claude/.claudio/<id>/
+
+Ring 3: Claude CLI children (unaware they're wrapped)
 ```
 
-Config example:
-```json
-{ "claude": { "sees": ["shared", "claude"] },
-  "claudio": { "sees": ["shared", "claudio", "claude"] } }
-```
+Full module map and extension points live in `.claude/CLAUDE.md`. Don't duplicate them here.
 
-Claudio sees everything. Claude sees shared + own. The firewall is just: files not symlinked into `_active/` don't exist from Claude's perspective.
+## What's Shipped
 
-## Build & Test
+**Core runtime**
+- PTY wrapper with transparent I/O passthrough
+- Multi-session supervisor with per-session sandbox (isolated JSONLs, per-session `settings.json`, shared memory via symlink)
+- Event bus for plugin coordination
+- Hook engine with rolling buffer, regex patterns, suppress/once semantics
+- Identity-based memory firewall (`.identities.json` + `_active/` symlinks)
+- Profiles (`~/.claudio/profiles.json`) with env files, clean mode, headless mode
+- 3-tier Claude-plugin management (official / local sources / individual)
+- Docker-style auto-generated instance names
 
-```bash
-npm run build              # tsc → dist/
-node test-smoke.mjs        # one-shot PTY + hook firing ✓
-node test-interactive.mjs  # interactive bash + stdin injection round-trip ✓
-node test-identity.mjs     # memory firewall assembly ✓
-```
+**Reload + daemon**
+- Layer A: browser auto-refresh on web asset change
+- Layer B: kill + `--resume` all sessions on plugin change, with auto-continue snapshot
+- Layer C: full engine respawn via exit code 100, state via `~/.claudio/hot-reload-snapshot.json`
+- Layer D: spec'd in `specs/layer-d-hot-swap.md`, not yet implemented
+- `claudio daemon start/stop/status/restart/logs` — detached headless mode
+- `claudio --claudio-attach` thin WS client (tmux-attach equivalent)
 
-All three tests passing as of initial build (2026-02-12).
+**Web server (one HTTP port 3100+)**
+- Single-page xterm.js UI with split-pane terminal tree, PWA (service worker, wake lock, push notifications)
+- REST API for sessions/bus/audit, WebSockets for terminal/events/Claudio-REPL/voice-media-stream
+- Password login (scrypt + rate limiting), bearer token auth
+- MCP server at `/mcp` exposing 10 tools (chat, sessions, state, model, mode, reload, interrupt, checkpoint, call, speak)
 
-## Brain Surgery — Patient Zero
+**Plugins (20)**
+- Session state extraction (glyph-based + JSONL tail)
+- Terminal REPL (Ctrl+L), ralph auto-continue (Ctrl+R), status overlay
+- Recipes + .clio playlists (YAML scripting)
+- Audit (sanitized) + Nectar (unredacted with trace_id per turn)
+- Context-window warnings, carapace prompt-injection scan
+- Discord bot + webhook (bidirectional), voice calls (Twilio + GCP + ngrok)
+- Notifications escalation (ntfy → SMS → Vapi/TTS)
+- FUSE copy-on-write workspace (optional dep)
+- eBPF SSL/TLS capture (optional, requires CAP_BPF)
+- TUI capture for sequence reverse-engineering
 
-Claudio was the first project to have brain surgery performed on it. The operation was a confirmed success: Claude had zero awareness that memory was externalized — continued operating completely normally with the symlinked memory directory (`~/.claude/projects/.../memory/` → `.context/memory/`). Had to be explicitly told his brain was in a jar before he even noticed. Full transplant, no rejection, no side effects.
+## Planned / In-Flight
 
-## Plugin Management (3-Tier System)
+- **Layer D hot-swap** — spec'd in `specs/layer-d-hot-swap.md`. Canary boot + pipe-proxy design, ~250 new lines.
+- **MCP `checkpoint` tool** — stub at `src/mcp/http-mcp.ts:418`. Phase 2 will chunk, embed, and summarize for vector store.
+- **npm publish** — not yet. Scope is `@ellyseum/claudio`.
+- **Turtles test** — formalized harness for Claude-wraps-Claude still pending.
 
-Claudio replaces the zshrc wrapper for plugin discovery. Manages plugins across 3 tiers:
+## Origin
 
-1. **Official** — `~/.claude/plugins/installed_plugins.json` (read-only, Claude handles loading)
-2. **Local** — `~/.claudio/plugins.json` registry (sources + individual plugins, Claudio injects)
-3. **CLI** — `--plugin-dir` flags passed to Claudio (highest priority)
+Born 2026-02-12 from the "claudorepo" concept (multi-repo Claude config management). Started as a plugin idea, pivoted to a PTY wrapper when the team realized: plugins run *inside* Anthropic's sandbox; a PTY wrapper runs *outside* and controls the I/O, not subject to Anthropic's hook limitations. "Hooks Anthropic doesn't expose" was the original killer requirement.
 
-Config structure (`~/.claudio/plugins.json`):
-```json
-{
-  "sources": [
-    { "type": "directory", "path": "~/projects/claude-plugins/plugins", "label": "marketplace" }
-  ],
-  "plugins": [
-    { "type": "path", "path": "~/projects/some-one-off", "label": "one-off" }
-  ],
-  "disabled": ["claude-discipline"]
-}
-```
+Since then: plugin management, daemon mode, multi-session, web UI, MCP, recipes, .clio, voice calls, notifications, Discord relay, audit trails, FUSE workspaces, hot-reload, and 20 builtin plugins.
 
-**Resolution pipeline**: CLI flags > individual plugins > sources (in order) > dedupe by plugin name from `.claude-plugin/plugin.json` > remove disabled > inject as `--plugin-dir` flags before spawning Claude.
+## Conventions
 
-**Commands**:
-- `claudio plugin list` — shows all 3 tiers
-- `claudio plugin add <path>` — auto-detects source dir vs individual plugin
-- `claudio plugin remove <path|label>` — remove from registry
-- `claudio plugin scan [path]` — preview what a source contains
-- `claudio plugin enable/disable <name>` — toggle disabled list
-- `--no-plugins` flag — skip injection entirely
-- `--plugin-dir <path>` — add plugin for this session only
+- Edit `src/`, never `dist/`. Hot-reload watches `dist/` and picks up changes automatically when tsc rebuilds.
+- `cli.ts` should never need edits — all engine logic lives in `core.ts`.
+- Plugins compose via `order.priority` groups then topological sort by `after`/`before` within each group.
+- Bus keys use dot-prefixes (`session.*`, `status.*`, `recipe.*`, etc.). See `.claude/CLAUDE.md` for the full convention.
+- Per-session state goes in `sessions.<id>.*`; active-session mirrors live at `session.*`.
+- Bridge hooks fail open by default — infrastructure errors don't block Claude.
 
-**Implementation**: `src/plugins.ts` (config I/O, discovery, resolution), CLI handlers in `src/cli.ts`, injection before ClaudeIO spawn.
+## Brain Surgery Status
 
-## Profiles System
-
-Lives at `~/.claudio/profiles.json`. Each profile can set:
-- `envFile` — path to env file to source (e.g., `~/.secrets/anthropic.env`)
-- `env` — inline env vars
-- `clean` — strip environment to minimal set (PATH, HOME, TERM, etc.)
-- `passthrough` — extra vars to keep in clean mode
-- `noLogin` — strip `.credentials.json` from Claude config
-- `model`, `skipPermissions`, `verbose`, `continue`, `resume`, `args` — Claude CLI flags
-
-Profiles merge into Claude args: profile defaults < plugins < CLI args (CLI wins).
-
-## Origin Story
-
-Born 2026-02-12 from the "claudorepo" concept. Started as a plugin idea for managing multi-repo projects. Evolved into a PTY wrapper when we realized:
-- Plugins run INSIDE Claude's sandbox (Anthropic's rules)
-- A PTY wrapper runs OUTSIDE — controls the I/O, not subject to Anthropic's hook limitations
-- "Hooks Anthropic doesn't expose" was the killer requirement
-- Brain surgery gave portable memory, claudio gives the control plane
-
-Plugin management added same session (2026-02-12). Replaces zshrc wrapper entirely — `alias claude="claudio"` is now sufficient.
+Active. The project's Claude Code auto-memory directory under `~/.claude/projects/` is a symlink to `.context/memory/` in this repo. Auto-memory writes land in git-trackable files; Claude has no awareness of the indirection.
