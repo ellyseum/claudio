@@ -1,1 +1,4 @@
-onlyBuiltDependencies: node-pty,esbuild
+allowBuilds:
+  node-pty: true
+  esbuild: true
+  protobufjs: false

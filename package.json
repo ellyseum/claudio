@@ -6,12 +6,6 @@
   "bin": {
     "claudio": "./dist/cli.js"
   },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "node-pty",
-      "esbuild"
-    ]
-  },
   "scripts": {
     "build": "tsc && cd src/web-ui && npx vite build && cd ../.. && chmod +x dist/cli.js",
     "build:web": "cd src/web-ui && npx vite build",
@@ -35,7 +29,6 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@honeybee-ai/carapace": "^1.0.2",
     "@modelcontextprotocol/sdk": "^1.26.0",
     "node-pty": "^1.0.0",
     "ws": "^8.19.0"
@@ -43,8 +36,7 @@
   "optionalDependencies": {
     "@google-cloud/speech": "^7.0.0",
     "@google-cloud/text-to-speech": "^6.0.0",
-    "discord.js": "^14.18.0",
-    "fuse-native": "^4.0.0"
+    "discord.js": "^14.18.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
