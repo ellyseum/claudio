@@ -1,8 +1,11 @@
 # Claudio
 
-A PTY wrapper for Claude Code. Sits outside Claude's sandbox and wraps the CLI in a real terminal, so Claude sees a normal session — but Claudio owns the I/O stream, runs a plugin runtime, exposes a web UI / MCP server / daemon mode, supports multiple concurrent Claude sessions, and hot-reloads itself in three layers.
+[![quality](https://github.com/ellyseum/claudio/actions/workflows/quality.yml/badge.svg)](https://github.com/ellyseum/claudio/actions/workflows/quality.yml)
+[![License: MIT](https://img.shields.io/github/license/ellyseum/claudio)](LICENSE)
 
-**Status**: 0.1.0, pre-release. Private repo. Not yet on npm.
+A PTY wrapper for Claude Code. It runs the CLI in a real terminal outside Claude's sandbox, so Claudio owns the I/O stream: it runs a plugin runtime, exposes a web UI, an MCP server and a daemon mode, supervises multiple concurrent Claude sessions, and hot-reloads itself in three layers.
+
+**Status**: 0.1.0, pre-release. Not yet on npm.
 
 ## Why
 
@@ -35,9 +38,12 @@ Not yet published. For now:
 git clone https://github.com/ellyseum/claudio
 cd claudio
 pnpm install
+(cd src/web-ui && npm ci)
 pnpm run build
 node dist/cli.js              # or alias: claudio
 ```
+
+Two plugins need packages that are not installed by default: `--workspace` requires `fuse-native`, `libfuse3-dev` and `fuse3`, and the prompt-injection scan in `carapace-guard` stays inactive unless `@honeybee-ai/carapace` is installed (it fails open).
 
 ## Quick Start
 
@@ -78,7 +84,7 @@ Ring 2: core.ts — the engine
 Ring 3: Claude CLI children (unaware they're wrapped)
 ```
 
-Details: [`.claude/CLAUDE.md`](.claude/CLAUDE.md) has the full module map, plugin init order, event bus key convention, and extension points.
+Source layout: `src/cli.ts` (supervisor), `src/core.ts` (engine), `src/builtin/` (plugins), `src/web-ui/` (browser UI), `src/clio/` (playlist runner).
 
 ## Plugin System
 
@@ -156,11 +162,13 @@ Secrets (optional, for integrations):
 
 Alpha. Core architecture is stable; adding new plugins is cheap; the web UI, MCP server, daemon mode, and hot-reload are all load-tested. Known gaps:
 
-- Layer D hot-swap spec'd, not implemented
+- Layer D hot-swap spec'd (`specs/layer-d-hot-swap.md`), not implemented
 - `checkpoint` MCP tool is stubbed
 - No npm package yet
 - Web UI has no native mobile nav (desktop + tablet only)
 
 ## License
 
-MIT — see `package.json`.
+MIT, see [LICENSE](LICENSE).
+
+By [Ellyseum](https://github.com/ellyseum). This repository does not accept outside contributions; issues are welcome.
