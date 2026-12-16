@@ -34,7 +34,7 @@
     "ws": "^8.19.0"
   },
   "optionalDependencies": {
-    "@google-cloud/speech": "^7.0.0",
+    "@google-cloud/speech": "^8.3.0",
     "@google-cloud/text-to-speech": "^6.0.0",
     "discord.js": "^14.18.0"
   },
